@@ -8,7 +8,7 @@
 // URLs keep proxy.js's shape: <this directory>__px/<absolute upstream URL>.
 
 // Shown by the diagnostics page, to tell which copy of this file is running.
-const SW_BUILD = '2026-12-10.3';
+const SW_BUILD = '2026-12-10.4';
 
 const CONFIG = {
   transport: 'libcurl',
@@ -3430,6 +3430,37 @@ function wispRoundTrip(relay, host, port, payload, limit) {
   });
 }
 
+// A WebSocket opened and timed: when it opened, and when its first message
+// came. Self-contained, since the diagnostics page runs a copy of it in the
+// page as well: filters can treat a page's sockets and a worker's differently.
+function wsProbe(url, limit) {
+  return new Promise((resolve) => {
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    let ws = null;
+    let timer = null;
+    let opened = null;
+    let done = false;
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch (e) {}
+      resolve(text);
+    };
+    timer = setTimeout(() => finish(opened === null
+      ? `never opened (waited ${limit / 1000}s)` : `opened after ${opened} ms, then nothing`), limit);
+    try { ws = new WebSocket(url); } catch (e) { finish('FAILED: ' + e.message); return; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { opened = ms(); };
+    ws.onmessage = () => finish(`opened after ${opened} ms, first message after ${ms()} ms`);
+    ws.onerror = () => finish(`FAILED: error after ${ms()} ms${opened === null ? ', before it opened' : ''}`);
+    ws.onclose = (e) => finish(`FAILED: closed (code ${e.code}) after ${ms()} ms`);
+  });
+}
+
+const WS_ECHO = 'wss://echo.websocket.org/';
+
 async function timedFetch(url, limit) {
   const t0 = performance.now();
   const ms = () => Math.round(performance.now() - t0);
@@ -3518,6 +3549,25 @@ button{margin-top:8px;padding:8px 16px;border-radius:8px;border:1px solid #45a29
       }
     }
 
+    {
+      const r = await wsProbe(WS_ECHO, 15000);
+      line(`websocket to ${WS_ECHO} (from worker)`, r, !/first message/.test(r));
+    }
+    if (kind !== 'cors') {
+      // The relay's host over plain HTTPS: blocked outright, or only its WebSockets?
+      const plain = relay.replace(/^ws/i, 'http');
+      const t0 = performance.now();
+      try {
+        await Promise.race([
+          fetch(plain, { mode: 'no-cors', cache: 'no-store', credentials: 'omit' }),
+          new Promise((_, fail) => setTimeout(() => fail(new Error('no answer in 15s')), 15000)),
+        ]);
+        line(`plain request to ${plain} (from worker)`, `answered after ${Math.round(performance.now() - t0)} ms`);
+      } catch (err) {
+        line(`plain request to ${plain} (from worker)`, `FAILED after ${Math.round(performance.now() - t0)} ms: ${errText(err)}`, true);
+      }
+    }
+
     for (const u of ['https://example.com/', 'https://www.google.com/']) {
       const r = await timedFetch(u, 40000);
       line('fetch ' + u, r, r.startsWith('FAILED'));
@@ -3531,8 +3581,39 @@ button{margin-top:8px;padding:8px 16px;border-radius:8px;border:1px solid #45a29
     }
     line('done', `${new Date().toISOString()}`);
   })().catch((err) => line('diagnostics crashed', errText(err), true)).then(() => {
-    send(`<textarea readonly id="t">${esc(lines.join('\n'))}</textarea>
-<button onclick="var t=document.getElementById('t');t.select();try{navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}this.textContent='Copied'">Copy results</button></div>`);
+    try {
+    // The same WebSockets again, from this page rather than the worker.
+    const cors = stateData && transportOf(stateData) === 'cors';
+    const page = { relay: cors ? null : ((stateData && stateData.wisp) || CONFIG.wisp), echo: WS_ECHO };
+    send(`<div class="l" id="wait"><b>page checks</b> running…</div>
+<textarea readonly id="t">${esc(lines.join('\n'))}</textarea>
+<button id="copy" disabled onclick="var t=document.getElementById('t');t.select();try{navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}this.textContent='Copied'">Copy results</button></div>
+<script>(async () => {
+  const probe = (${wsProbe});
+  const P = ${JSON.stringify(page).replace(/</g, '\\u003c')};
+  const t = document.getElementById('t');
+  const wait = document.getElementById('wait');
+  const add = (label, value, bad) => {
+    const d = document.createElement('div');
+    d.className = 'l' + (bad ? ' bad' : '');
+    const b = document.createElement('b');
+    b.textContent = label;
+    d.append(b, ' ' + value);
+    wait.before(d);
+    t.value += '\\n' + label + ': ' + value;
+  };
+  for (const [label, url] of [['relay websocket (from page)', P.relay], ['websocket to ' + P.echo + ' (from page)', P.echo]]) {
+    if (!url) continue;
+    const r = await probe(url, 15000);
+    add(label, r, !/first message/.test(r));
+  }
+  add('page checks done', new Date().toISOString());
+  wait.remove();
+  document.getElementById('copy').disabled = false;
+})();</script>`);
+    } catch (err) {
+      send(`<div class="l bad"><b>diagnostics crashed</b> ${esc(errText(err))}</div></div>`);
+    }
     try { ctrl.close(); } catch (err) {}
   });
   try { event.waitUntil(work); } catch (err) {}
