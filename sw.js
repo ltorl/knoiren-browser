@@ -1,16 +1,21 @@
 // ================================================================ Peekaboom (static)
 //
 // A port of proxy.js to a service worker. Everything the Node version did with
-// sockets is done with libcurl.js over a Wisp relay, so the proxy needs no
-// server of its own: open.svg installs this file and it answers every
+// sockets is done with libcurl.js or epoxy over a Wisp relay, or with plain
+// fetch() through a CORS proxy, so the proxy needs no server of its own: open.svg installs this file and it answers every
 // request under its own directory.
 //
 // URLs keep proxy.js's shape: <this directory>__px/<absolute upstream URL>.
 
 const CONFIG = {
+  transport: 'libcurl',
   wisp: 'wss://anura.pro/',
+  // No default: there is no public CORS proxy worth trusting by default.
+  cors: '',
   libcurl: 'https://cdn.jsdelivr.net/npm/libcurl.js@0.7.4/libcurl.js',
   wasm: 'https://cdn.jsdelivr.net/npm/libcurl.js@0.7.4/libcurl.wasm',
+  epoxy: 'https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-tls@2.1.20-1/full/epoxy.js',
+  epoxyWasm: 'https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-tls@2.1.20-1/full/epoxy.wasm',
 };
 
 // Where this deployment lives. A worker's scope can never be wider than the
@@ -34,57 +39,435 @@ const HOME_PATH = new RegExp('^' + BASE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const STATE_CACHE = '__px-state';
 const STATE_KEY = ME + BASE + '__px_state';
 
-// ---------------------------------------------------------------- libcurl.js
+// ---------------------------------------------------------------- transports
+//
+// Three ways out to the real web, picked in Settings:
+//   libcurl  libcurl.js over a Wisp relay (the default)
+//   epoxy    epoxy-tls over a Wisp relay
+//   cors     plain fetch() through any CORS proxy, with no WebSocket relay at
+//            all. Sites see the proxy's own headers: no cookies go upstream
+//            and none come back, so logins mostly won't stick.
+// Each one answers fetch(url, init) with a Response-shaped object that also
+// carries raw_headers ([name, value] pairs, Set-Cookie included) and, when the
+// transport followed redirects itself, finalUrl; and socket(url, protocols,
+// headers) with an object the WebSocket bridge below drives.
 
-// A service worker may only import scripts while it is first evaluated, so the
-// transport is pulled in here and the wasm is compiled on the first request.
+const TRANSPORTS = ['libcurl', 'epoxy', 'cors'];
+
+// A service worker may only import scripts while it is first evaluated, so
+// libcurl.js is pulled in here and its wasm is compiled on the first request.
+// epoxy is a module, which a classic worker can't import, so it is fetched and
+// evaluated only when it is picked -- see loadEpoxy().
 let bootError = null;
 try { importScripts(CONFIG.libcurl); } catch (err) { bootError = err; }
 
-let session = null;
-let curlReady = null;
+let transportReady = null;
 
-function curl() {
-  if (curlReady) return curlReady;
-  curlReady = (async () => {
-    if (bootError) throw bootError;
+function transportOf(st) {
+  return TRANSPORTS.includes(st.transport) ? st.transport : CONFIG.transport;
+}
+
+function upstream() {
+  if (transportReady) return transportReady;
+  transportReady = (async () => {
     const st = await state();
-    patchLibcurl();
-    libcurl.set_websocket(st.wisp || CONFIG.wisp);
-    await libcurl.load_wasm(CONFIG.wasm);
-    session = new libcurl.HTTPSession();
-    return session;
+    const kind = transportOf(st);
+    if (kind === 'epoxy') return epoxyTransport(st.wisp || CONFIG.wisp);
+    if (kind === 'cors') return corsTransport(st.cors || CONFIG.cors);
+    return libcurlTransport(st.wisp || CONFIG.wisp);
   })();
-  curlReady.catch(() => { curlReady = null; });
-  return curlReady;
+  transportReady.catch(() => { transportReady = null; });
+  return transportReady;
 }
 
-let patched = false;
-function patchLibcurl() {
-  if (patched) return;
-  patched = true;
-  // Responses with a null-body status must be built without one.
-  const make = libcurl.HTTPSession.create_response.bind(libcurl.HTTPSession);
-  libcurl.HTTPSession.create_response = (data, info) =>
-    make([204, 205, 304].includes(info.status) ? null : data, info);
+// Settings changed: the next request starts the transport over. Requests and
+// sockets already under way keep the one they started with.
+function resetTransport() {
+  transportReady = null;
 }
 
-// Upstream request. `headers` is a plain object: unlike fetch(), libcurl sends
-// Cookie, Referer, Origin and Sec-* as given.
-async function curlFetch(url, init) {
-  const s = await curl();
+// Upstream request. `headers` is a plain object: unlike fetch(), the Wisp
+// transports send Cookie, Referer, Origin and Sec-* as given.
+async function upstreamFetch(url, init) {
+  const t = await upstream();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), UPSTREAM_TIMEOUT_MS);
+  let timer;
+  const timeout = new Promise((_, fail) => {
+    timer = setTimeout(() => {
+      ctrl.abort();
+      fail(new Error('aborted: no response in time'));
+    }, UPSTREAM_TIMEOUT_MS);
+  });
   try {
-    return await s.fetch(url, { ...init, signal: ctrl.signal });
+    return await Promise.race([t.fetch(url, { ...init, signal: ctrl.signal }), timeout]);
   } finally {
     clearTimeout(timer);
   }
 }
 
+// What a transport that failed to start says about itself, for the error page.
+function transportError(err) {
+  const kind = stateData ? transportOf(stateData) : CONFIG.transport;
+  if (kind === 'libcurl' && bootError) return `Could not load libcurl.js from\n${CONFIG.libcurl}\n\n${errText(bootError)}`;
+  if (kind === 'epoxy') return `Could not start epoxy from\n${CONFIG.epoxy}\n\n${errText(err)}`;
+  return errText(err);
+}
+
+// The WebSocket bridge's view of a socket, whatever carries it.
+function bridgeSocket() {
+  return {
+    onopen: null, onmessage: null, onclose: null, onerror: null,
+    fire(name, ...args) { const fn = this[name]; if (fn) try { fn(...args); } catch (err) {} },
+  };
+}
+
+// -------------------------------------------------- libcurl.js
+
+let libcurlPatched = false;
+
+async function libcurlTransport(wisp) {
+  if (bootError) throw bootError;
+  if (!libcurlPatched) {
+    libcurlPatched = true;
+    // Responses with a null-body status must be built without one.
+    const make = libcurl.HTTPSession.create_response.bind(libcurl.HTTPSession);
+    libcurl.HTTPSession.create_response = (data, info) =>
+      make([204, 205, 304].includes(info.status) ? null : data, info);
+  }
+  libcurl.set_websocket(wisp);
+  await libcurl.load_wasm(CONFIG.wasm);
+  const session = new libcurl.HTTPSession();
+  return {
+    fetch: (url, init) => session.fetch(url, init),
+    socket(url, protocols, headers) {
+      const s = bridgeSocket();
+      const ws = new libcurl.CurlWebSocket(url, protocols, { headers });
+      // libcurl never sees the peer's close frame, so a close is always 1005.
+      ws.onopen = () => s.fire('onopen', '');
+      ws.onmessage = (data) => s.fire('onmessage', data);
+      ws.onclose = () => s.fire('onclose', 1005, '', true);
+      ws.onerror = () => s.fire('onerror');
+      s.send = (data) => ws.send(typeof data === 'string' ? data : new Uint8Array(data));
+      s.close = () => ws.close();
+      return s;
+    },
+  };
+}
+
+// -------------------------------------------------- epoxy
+
+let epoxyModule = null;
+
+// epoxy ships only as an ES module, and a classic service worker can neither
+// import() nor importScripts() one. Its glue is small and plain, so it is
+// turned into a script by hand: the one data: import inlined, the exports made
+// ordinary bindings, and the wasm handed over by URL instead of import.meta.
+function loadEpoxy() {
+  if (epoxyModule) return epoxyModule;
+  epoxyModule = (async () => {
+    const r = await fetch(CONFIG.epoxy, { cache: 'force-cache' });
+    if (!r.ok) throw new Error(`${CONFIG.epoxy} answered ${r.status}`);
+    let src = await r.text();
+    src = src.replace(/^\s*import\s*\{[^}]*\}\s*from\s*'data:text\/javascript;base64,([^']*)';?/m,
+      (m, b64) => atob(b64).replace(/^export\s+/gm, ''));
+    if (/^\s*import[\s{]/m.test(src)) throw new Error('epoxy imports something this loader does not know about');
+    src = src.replace(/^export\s+default\s+[^;\n]+;?/m, '')
+      .replace(/^export\s+(?=(?:async\s+)?(?:class|const|function|let|var)\b)/gm, '')
+      .replace(/import\.meta\.url/g, '__px_epoxy_url');
+    const make = (0, eval)('(function (__px_epoxy_url) {\'use strict\';\n' + src
+      + '\n;return { init: __wbg_init, EpoxyClient, EpoxyClientOptions, info };\n})');
+    const E = make(CONFIG.epoxy);
+    await E.init({ module_or_path: CONFIG.epoxyWasm });
+    return E;
+  })();
+  epoxyModule.catch(() => { epoxyModule = null; });
+  return epoxyModule;
+}
+
+async function epoxyTransport(wisp) {
+  const E = await loadEpoxy();
+  const opts = new E.EpoxyClientOptions();
+  opts.user_agent = navigator.userAgent;
+  opts.udp_extension_required = false;
+  const client = new E.EpoxyClient(wisp, opts);
+  return {
+    async fetch(url, init) {
+      const { signal, ...rest } = init;
+      const r = await client.fetch(url, {
+        method: rest.method, headers: rest.headers, body: rest.body || undefined, redirect: 'manual',
+      });
+      // rawHeaders: { name: value }, with a list for a repeated header such
+      // as Set-Cookie. epoxy has already decoded the body; decodedBody() sees
+      // that from the bytes.
+      const raw = [];
+      for (const [k, v] of Object.entries(r.rawHeaders || {})) {
+        for (const one of Array.isArray(v) ? v : [v]) raw.push([k, String(one)]);
+      }
+      return {
+        status: r.status, statusText: r.statusText, headers: r.headers, body: r.body, raw_headers: raw,
+      };
+    },
+    socket: (url, protocols, headers) => epoxySocket(client, url, protocols, headers),
+  };
+}
+
+// epoxy 2.1's own WebSocket never flushes its TLS stream, so on wss:// each
+// message sat unsent until the next one pushed it out. The protocol (RFC 6455)
+// is spoken here instead, over epoxy's raw TLS or TCP stream, which writes
+// straight through; it also gives the bridge real close codes and the
+// subprotocol the server picked.
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const wsEnc = new TextEncoder();
+
+function wsFrame(opcode, payload) {
+  const len = payload.length;
+  const head = len < 126 ? 2 : len < 65536 ? 4 : 10;
+  const out = new Uint8Array(head + 4 + len);
+  out[0] = 0x80 | opcode;
+  if (len < 126) out[1] = 0x80 | len;
+  else if (len < 65536) { out[1] = 0x80 | 126; out[2] = len >> 8; out[3] = len & 255; }
+  else {
+    out[1] = 0x80 | 127;
+    const dv = new DataView(out.buffer);
+    dv.setUint32(2, Math.floor(len / 4294967296));
+    dv.setUint32(6, len >>> 0);
+  }
+  // A client masks everything it sends.
+  const mask = crypto.getRandomValues(new Uint8Array(4));
+  out.set(mask, head);
+  for (let i = 0; i < len; i++) out[head + 4 + i] = payload[i] ^ mask[i & 3];
+  return out;
+}
+
+function wsConcat(a, b) {
+  if (!a.length) return b;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+}
+
+function epoxySocket(client, url, protocols, headers) {
+  const s = bridgeSocket();
+  const u = new URL(url);
+  const secure = u.protocol === 'wss:';
+  const port = u.port || (secure ? '443' : '80');
+  let state = 0; // 0 connecting, 1 open, 2 closing, 3 closed
+  let reader = null;
+  let writer = null;
+  let writing = Promise.resolve();
+  let closeTimer = null;
+
+  const write = (bytes) => {
+    writing = writing.then(() => writer && writer.write(bytes)).catch(() => {});
+    return writing;
+  };
+  const shut = () => {
+    clearTimeout(closeTimer);
+    try { if (reader) reader.cancel().catch(() => {}); } catch (err) {}
+    try { if (writer) writer.close().catch(() => {}); } catch (err) {}
+  };
+  const end = (code, reason, clean) => {
+    if (state === 3) return;
+    const wasOpen = state > 0;
+    state = 3;
+    shut();
+    if (wasOpen) s.fire('onclose', code, reason, clean);
+    else s.fire('onerror');
+  };
+
+  (async () => {
+    const host = `${u.hostname}:${port}`;
+    const io = secure ? await client.connect_tls(`wss://${host}`) : await client.connect_tcp(`ws://${host}`);
+    if (state === 3) { try { io.read.cancel(); io.write.abort(); } catch (err) {} return; }
+    reader = io.read.getReader();
+    writer = io.write.getWriter();
+
+    const key = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+    let req = `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n`
+      + `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`;
+    if (protocols.length) req += `Sec-WebSocket-Protocol: ${protocols.join(', ')}\r\n`;
+    for (const [k, v] of Object.entries(headers)) {
+      if (!/[\r\n:]/.test(k) && !/[\r\n]/.test(v)) req += `${k}: ${v}\r\n`;
+    }
+    await write(wsEnc.encode(req + '\r\n'));
+
+    // The handshake answer, up to the blank line; whatever follows it is
+    // already frames.
+    let buf = new Uint8Array(0);
+    let headEnd = -1;
+    while (headEnd < 0) {
+      const r = await reader.read();
+      if (r.done) throw new Error('closed during the handshake');
+      buf = wsConcat(buf, r.value);
+      for (let i = 3; i < buf.length; i++) {
+        if (buf[i - 3] === 13 && buf[i - 2] === 10 && buf[i - 1] === 13 && buf[i] === 10) { headEnd = i + 1; break; }
+      }
+      if (headEnd < 0 && buf.length > 65536) throw new Error('handshake answer too long');
+    }
+    const lines = new TextDecoder().decode(buf.subarray(0, headEnd)).split('\r\n');
+    if (!/^HTTP\/1\.[01] 101\b/.test(lines[0])) throw new Error('handshake refused: ' + lines[0]);
+    const got = {};
+    for (const line of lines.slice(1)) {
+      const i = line.indexOf(':');
+      if (i > 0) got[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    const digest = await crypto.subtle.digest('SHA-1', wsEnc.encode(key + WS_GUID));
+    if (got['sec-websocket-accept'] !== btoa(String.fromCharCode(...new Uint8Array(digest)))) {
+      throw new Error('bad Sec-WebSocket-Accept');
+    }
+    buf = buf.slice(headEnd);
+    if (state === 3) return;
+    state = 1;
+    s.fire('onopen', got['sec-websocket-protocol'] || '');
+
+    let parts = [];
+    let partType = 0;
+    const decoder = new TextDecoder();
+    for (;;) {
+      // One whole frame from the front of buf, if it is all there.
+      let frame = null;
+      if (buf.length >= 2) {
+        const masked = buf[1] & 0x80;
+        let len = buf[1] & 0x7f;
+        let at = 2;
+        if (len === 126 && buf.length >= 4) { len = (buf[2] << 8) | buf[3]; at = 4; }
+        else if (len === 127 && buf.length >= 10) {
+          const dv = new DataView(buf.buffer, buf.byteOffset);
+          len = dv.getUint32(2) * 4294967296 + dv.getUint32(6);
+          at = 10;
+        } else if (len >= 126) len = -1;
+        if (len >= 0 && buf.length >= at + (masked ? 4 : 0) + len) {
+          const maskAt = at;
+          if (masked) at += 4;
+          const payload = buf.slice(at, at + len);
+          if (masked) for (let i = 0; i < len; i++) payload[i] ^= buf[maskAt + (i & 3)];
+          frame = { fin: !!(buf[0] & 0x80), op: buf[0] & 0x0f, payload };
+          buf = buf.slice(at + len);
+        }
+      }
+      if (!frame) {
+        const r = await reader.read();
+        if (r.done) { end(1006, '', false); return; }
+        buf = wsConcat(buf, r.value);
+        continue;
+      }
+
+      const { fin, op, payload } = frame;
+      if (op === 0x9) { if (state === 1) write(wsFrame(0xa, payload)); continue; }
+      if (op === 0xa) continue;
+      if (op === 0x8) {
+        const code = payload.length >= 2 ? (payload[0] << 8) | payload[1] : 1005;
+        const reason = payload.length > 2 ? decoder.decode(payload.subarray(2)) : '';
+        // Answer a close the server started; ours was answered already.
+        if (state === 1) await write(wsFrame(0x8, payload.subarray(0, 2)));
+        end(code, reason, true);
+        return;
+      }
+      if (op === 0x1 || op === 0x2) { parts = [payload]; partType = op; }
+      else if (op === 0x0 && partType) parts.push(payload);
+      else continue;
+      if (!fin) continue;
+      let data = parts.length === 1 ? parts[0] : parts.reduce(wsConcat, new Uint8Array(0));
+      if (partType === 0x1) data = decoder.decode(data);
+      parts = [];
+      partType = 0;
+      if (state === 1) s.fire('onmessage', data);
+    }
+  })().catch(() => end(1006, '', false));
+
+  s.send = (data) => {
+    if (state !== 1) return;
+    if (typeof data === 'string') write(wsFrame(0x1, wsEnc.encode(data)));
+    else write(wsFrame(0x2, new Uint8Array(data)));
+  };
+  s.close = (code, reason) => {
+    if (state === 0) { end(1006, '', false); return; }
+    if (state !== 1) return;
+    state = 2;
+    let payload = new Uint8Array(0);
+    if (code) {
+      const r = wsEnc.encode(reason || '').subarray(0, 123);
+      payload = new Uint8Array(2 + r.length);
+      payload[0] = code >> 8;
+      payload[1] = code & 255;
+      payload.set(r, 2);
+    }
+    write(wsFrame(0x8, payload));
+    // Wait a little for the server's answer, then drop the connection.
+    closeTimer = setTimeout(() => end(code || 1005, reason || '', false), 5000);
+  };
+  return s;
+}
+
+// -------------------------------------------------- CORS proxy
+
+// "https://proxy.example/?url={url}" gets the address encoded in place of
+// {url}; anything else gets it appended as it is, which is what
+// cors-anywhere-style proxies want ("https://proxy.example/").
+function corsUrl(template, url) {
+  if (template.includes('{url}')) return template.split('{url}').join(encodeURIComponent(url));
+  if (/[?&=]$/.test(template)) return template + encodeURIComponent(url);
+  return template + url;
+}
+
+// Headers fetch() won't send, or that only make sense on a direct connection.
+const CORS_DROP = /^(?:cookie|cookie2|origin|referer|user-agent|host|connection|content-length|accept-encoding|accept-charset|dnt|keep-alive|te|trailer|transfer-encoding|upgrade|via|expect|sec-.*|proxy-.*)$/i;
+
+function corsTransport(template) {
+  template = String(template || '').trim();
+  if (!template) throw new Error('No CORS proxy is set. Enter one in Settings.');
+  return {
+    async fetch(url, init) {
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(init.headers || {})) {
+        if (CORS_DROP.test(k)) continue;
+        try { headers.append(k, v); } catch (err) {}
+      }
+      // Redirects are followed by the browser here: a manual one comes back
+      // opaque, with neither its status nor its Location to be read.
+      const r = await fetch(corsUrl(template, url), {
+        method: init.method, headers, body: init.body || undefined, signal: init.signal,
+        redirect: 'follow', credentials: 'omit', mode: 'cors', cache: 'no-store', referrerPolicy: 'no-referrer',
+      });
+      // fetch() has already decoded the body, and the length (when the proxy
+      // exposes it) is of the encoded one, so neither header may pass on.
+      const raw = [];
+      for (const [k, v] of r.headers) {
+        if (!/^(?:content-encoding|content-length)$/i.test(k)) raw.push([k, v]);
+      }
+      const out = new Headers(raw);
+      // Where the redirects ended up, from proxies that say (cors-anywhere does).
+      const finalUrl = r.headers.get('x-final-url') || r.headers.get('x-request-url') || '';
+      return {
+        status: r.status, statusText: r.statusText, headers: out, body: r.body, raw_headers: raw,
+        finalUrl: finalUrl && finalUrl !== url ? finalUrl : '',
+      };
+    },
+    // No relay: the worker opens the socket itself, straight to the site,
+    // which sees this deployment's origin rather than its own.
+    socket(url, protocols) {
+      if (typeof WebSocket !== 'function') throw new Error('This browser has no WebSocket in service workers.');
+      const s = bridgeSocket();
+      const ws = new WebSocket(url, protocols);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => s.fire('onopen', ws.protocol);
+      ws.onmessage = (e) => s.fire('onmessage', e.data);
+      ws.onclose = (e) => s.fire('onclose', e.code, e.reason, e.wasClean);
+      ws.onerror = () => s.fire('onerror');
+      s.send = (data) => ws.send(data);
+      s.close = (code, reason) => {
+        try { ws.close(code, reason); } catch (err) { ws.close(); }
+      };
+      s.native = ws;
+      return s;
+    },
+  };
+}
+
 // ---------------------------------------------------------------- stored state
 
-// Cookies, the Wisp relay and the last site browsed outlive the worker, which
+// Cookies, the transport settings and the last site browsed outlive the worker, which
 // the browser stops whenever it has been idle for a few seconds.
 let stateData = null;
 let statePromise = null;
@@ -92,7 +475,7 @@ let statePromise = null;
 function state() {
   if (statePromise) return statePromise;
   statePromise = (async () => {
-    const d = { wisp: CONFIG.wisp, jar: {}, lastSite: null };
+    const d = { transport: CONFIG.transport, wisp: CONFIG.wisp, cors: CONFIG.cors, jar: {}, lastSite: null };
     try {
       const hit = await (await caches.open(STATE_CACHE)).match(STATE_KEY);
       if (hit) Object.assign(d, await hit.json());
@@ -2648,13 +3031,22 @@ async function proxyUpstream(event, request, self_, target, refUp) {
   for (let hop = 0; ; hop++) {
     const headers = upstreamHeaders(request, target, refUp, method);
     try {
-      resp = await curlFetch(target.href, {
+      resp = await upstreamFetch(target.href, {
         method, headers, body, redirect: 'manual', credentials: 'omit',
       });
     } catch (err) {
       const timedOut = /abort/i.test(errText(err));
       return errorPage(timedOut ? 504 : 502, timedOut ? 'Site timed out' : 'Could not reach site',
         `${target.href}\n${timedOut ? `No response within ${UPSTREAM_TIMEOUT_MS / 1000}s.` : errText(err)}`);
+    }
+
+    // A transport that followed the redirects itself (the CORS one) says
+    // where they ended, so the page and its relative URLs resolve there.
+    if (resp.finalUrl) {
+      try {
+        const final = new URL(resp.finalUrl);
+        if (/^https?:$/.test(final.protocol) && !blockedReason(final, MEU)) target = final;
+      } catch (err) {}
     }
 
     site = cookieSite(target.hostname);
@@ -2790,7 +3182,8 @@ async function siteOf(event, request) {
 // ---------------------------------------------------------------- WebSockets
 
 // Service workers can't intercept WebSockets, so the prelude's shim hands each
-// one here over a MessagePort and curl opens it through the Wisp relay.
+// one here over a MessagePort and the transport opens it: through the Wisp
+// relay, or directly from here when going through a CORS proxy.
 async function openSocket(event, msg, port) {
   let target;
   try { target = new URL(msg.url); } catch (err) { return; }
@@ -2806,6 +3199,7 @@ async function openSocket(event, msg, port) {
   try { event.waitUntil(alive); } catch (err) {}
 
   let ws = null;
+  let opened = false;
   let closed = false;
   const finish = (code, reason, clean, error) => {
     if (closed) return;
@@ -2816,44 +3210,46 @@ async function openSocket(event, msg, port) {
     done();
   };
   const timer = setTimeout(() => {
-    // A failed handshake never reports itself, so time it out here.
-    if (ws && !ws.connected) { try { ws.close(); } catch (err) {} finish(1006, '', false, true); }
+    // A failed handshake doesn't always report itself, so time it out here.
+    if (!opened) { try { if (ws) ws.close(); } catch (err) {} finish(1006, '', false, true); }
   }, 20000);
 
   try {
-    await curl();
+    const t = await upstream();
     const site = cookieSite(http.hostname);
     const headers = { Origin: msg.origin || http.origin, 'User-Agent': navigator.userAgent };
     const cookie = jarHeader(site);
     if (cookie) headers.Cookie = cookie;
-    ws = new libcurl.CurlWebSocket(target.href, msg.protocols || [], { headers });
+    ws = t.socket(target.href, msg.protocols || [], headers);
   } catch (err) {
     finish(1006, '', false, true);
     return;
   }
 
-  ws.onopen = () => {
+  ws.onopen = (protocol) => {
+    opened = true;
     clearTimeout(timer);
-    try { port.postMessage({ t: 'open', protocol: (msg.protocols || [])[0] || '' }); } catch (err) {}
+    try { port.postMessage({ t: 'open', protocol: protocol || (msg.protocols || [])[0] || '' }); } catch (err) {}
   };
   ws.onmessage = (data) => {
     if (closed) return;
     if (typeof data === 'string') port.postMessage({ t: 'msg', d: data });
     else {
-      const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      const buf = data instanceof ArrayBuffer
+        ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
       port.postMessage({ t: 'msg', d: buf }, [buf]);
     }
   };
-  ws.onclose = () => finish(1005, '', true, false);
+  ws.onclose = (code, reason, clean) => finish(code || 1005, reason, clean, false);
   ws.onerror = () => finish(1006, '', false, true);
 
   port.onmessage = (e) => {
     const m = e.data;
     if (!m || closed) return;
     if (m.t === 'send') {
-      try { ws.send(typeof m.d === 'string' ? m.d : new Uint8Array(m.d)); } catch (err) {}
+      try { ws.send(m.d); } catch (err) {}
     } else if (m.t === 'close') {
-      try { ws.close(); } catch (err) {}
+      try { ws.close(m.code, m.reason); } catch (err) {}
       finish(m.code || 1005, m.reason, true, false);
     }
   };
@@ -2890,14 +3286,31 @@ self.addEventListener('message', (event) => {
     } else if (msg.__px === 'ws-open' && event.ports && event.ports[0]) {
       await openSocket(event, msg, event.ports[0]);
     } else if (msg.__px === 'config') {
-      if (msg.wisp && msg.wisp !== stateData.wisp) {
-        stateData.wisp = msg.wisp;
-        await saveState();
-        // The relay is chosen when the transport starts, so start over.
-        curlReady = null;
-        session = null;
+      let changed = false;
+      if (msg.wisp && msg.wisp !== stateData.wisp) { stateData.wisp = msg.wisp; changed = true; }
+      if (TRANSPORTS.includes(msg.transport) && msg.transport !== stateData.transport) {
+        stateData.transport = msg.transport;
+        changed = true;
       }
-      if (source) source.postMessage({ __px: 'config', wisp: stateData.wisp, ok: !bootError });
+      if (typeof msg.cors === 'string' && msg.cors !== stateData.cors) { stateData.cors = msg.cors; changed = true; }
+      if (changed) {
+        await saveState();
+        // The relay and the transport are chosen when it starts, so start over.
+        resetTransport();
+      }
+      // Say whether it comes up, if that is known within a few seconds; a slow
+      // download of the wasm is not a failure.
+      let error = '';
+      await Promise.race([
+        upstream().then(() => {}, (err) => { error = transportError(err); }),
+        new Promise((r) => setTimeout(r, 6000)),
+      ]);
+      if (source) {
+        source.postMessage({
+          __px: 'config', transport: transportOf(stateData), wisp: stateData.wisp, cors: stateData.cors,
+          ok: !error, error,
+        });
+      }
     } else if (msg.__px === 'reset') {
       stateData.jar = {};
       await saveState();
@@ -2946,8 +3359,8 @@ async function route(event, request, url) {
     if (target.protocol === 'ws:') target.protocol = 'http:';
     const blocked = blockedReason(target, MEU);
     if (blocked) return errorPage(403, 'Blocked', blocked);
-    if (bootError) {
-      return errorPage(502, 'Transport unavailable', `Could not load libcurl.js from\n${CONFIG.libcurl}\n\n${errText(bootError)}`);
+    try { await upstream(); } catch (err) {
+      return errorPage(502, 'Transport unavailable', transportError(err));
     }
     return await proxyUpstream(event, request, self_, target, await refererUpstream(event, request));
   } catch (err) {

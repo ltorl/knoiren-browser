@@ -71,6 +71,24 @@ npx @mercuryworkshop/wisp-js
 Then enter `ws://localhost:5001` in the settings page.
 
 <br>
+
+### Transports
+
+Pick one under **Settings → Transport**:
+
+| Transport    | Goes through   | Notes                                                                                                   |
+| ------------ | -------------- | ------------------------------------------------------------------------------------------------------- |
+| `libcurl.js` | a wisp relay   | The default.                                                                                            |
+| `epoxy`      | a wisp relay   | [epoxy-tls](https://github.com/MercuryWorkshop/epoxy-tls) instead of libcurl.js. Downloads ~1 MB the first time. |
+| `CORS proxy` | any CORS proxy | No WebSocket relay needed, so it works where WebSockets are blocked. See below.                         |
+
+The CORS proxy address takes `{url}` where the site's address goes, e.g. `https://host/?url={url}`.
+Without `{url}` the address is appended as-is, which is what cors-anywhere-style proxies (`https://host/`) expect.
+
+In CORS mode the browser won't let the proxy send cookies or headers like `Referer` and `User-Agent`, and it can't read `Set-Cookie` back, so logins usually won't stick.
+Sites' own WebSockets connect directly from your browser instead of going through a relay.
+
+<br>
 <br>
 <br>
 <br>
@@ -206,7 +224,7 @@ These make it support almost all sites just like a regular browser. The only sit
                  └─────────────┬──────────────┘
                                ▼
                  ┌─────────────▼──────────────┐
-                 │ Wisp server          [set] │   forwards fetch request
+                 │ Wisp server or CORS  [set] │   forwards fetch request
                  └─────────────┬──────────────┘
                                ▼
                          the real web
@@ -221,7 +239,9 @@ Everything is optional. Set these in settings:
 
 | Setting        | Default           | What it does                                                                 |
 | -------------- | ----------------- | ---------------------------------------------------------------------------- |
-| `WISP RELAY`   | `wss://anura.pro` | forwards fetch request                                                       |
+| `TRANSPORT`    | `libcurl.js`      | `libcurl.js` or `epoxy` over the wisp relay, or `CORS proxy`                 |
+| `WISP RELAY`   | `wss://anura.pro` | forwards fetch request (libcurl.js and epoxy)                                |
+| `CORS PROXY`   | none              | forwards fetch request (CORS proxy), e.g. `https://host/?url={url}`          |
 
 
 </details>

@@ -1494,13 +1494,23 @@ void main() {
         // about:blank window, where location says nothing about where the page
         // came from while its base URL still does.
         (function () {
-            // libcurl.js dials its sockets through a Wisp relay. sw.js has the
-            // same default and remembers whatever it was last given, but the
+            // How sw.js reaches the web: libcurl.js or epoxy dialling through a
+            // Wisp relay, or plain fetch() through a CORS proxy. sw.js has the
+            // same defaults and remembers whatever it was last given, but the
             // page hands its own copy over on every start, so Settings decides.
+            var TRANSPORTS = ['libcurl', 'epoxy', 'cors'];
+            var TRANSPORT_DEFAULT = 'libcurl';
             var WISP_DEFAULT = 'wss://anura.pro/';
+            var TKEY = '__px_transport';
             var WKEY = '__px_wisp';
-            var WISP = WISP_DEFAULT;
-            try { WISP = localStorage.getItem(WKEY) || WISP_DEFAULT; } catch (e) { }
+            var CKEY = '__px_cors';
+            var CONF = { transport: TRANSPORT_DEFAULT, wisp: WISP_DEFAULT, cors: '' };
+            try {
+                var t = localStorage.getItem(TKEY);
+                if (TRANSPORTS.indexOf(t) >= 0) CONF.transport = t;
+                CONF.wisp = localStorage.getItem(WKEY) || WISP_DEFAULT;
+                CONF.cors = localStorage.getItem(CKEY) || '';
+            } catch (e) { }
             var BKEY = '__px_base';
             var sw = navigator.serviceWorker;
 
@@ -1560,10 +1570,14 @@ void main() {
                 // service worker container of its own -- see PX.ready.
                 written: written,
                 home: home,
-                // The Wisp relay, and the way Settings points it elsewhere.
-                wisp: WISP,
+                // The transport, its Wisp relay or CORS proxy, and the way
+                // Settings changes them.
+                transport: CONF.transport,
+                transportDefault: TRANSPORT_DEFAULT,
+                wisp: CONF.wisp,
                 wispDefault: WISP_DEFAULT,
-                setWisp: setWisp,
+                cors: CONF.cors,
+                setTransport: setTransport,
                 ready: null
             };
             if (home) { try { localStorage.setItem(BKEY, BASE); } catch (e) { } }
@@ -1589,7 +1603,7 @@ void main() {
                 });
             }
 
-            // Hand the worker the relay and ask whether it came up.
+            // Hand the worker the transport settings and ask whether it came up.
             function ask(worker, msg) {
                 return new Promise(function (done) {
                     var t = setTimeout(function () { done(null); }, 8000);
@@ -1608,7 +1622,7 @@ void main() {
             // document that was written into a blank window and so has no
             // usable container of its own. open.svg wrote this page, so it is
             // there, and a host that serves .html as text/plain still runs it.
-            function install(wisp) {
+            function install(conf) {
                 return new Promise(function (resolve) {
                     var frame = document.createElement('iframe');
                     frame.setAttribute('aria-hidden', 'true');
@@ -1632,37 +1646,59 @@ void main() {
                     }, 12000);
                     window.addEventListener('message', on);
                     frame.src = BASE + 'open.svg?px=register'
-                        + (wisp ? '&wisp=' + encodeURIComponent(wisp) : '');
+                        + '&wisp=' + encodeURIComponent(conf.wisp)
+                        + '&transport=' + encodeURIComponent(conf.transport)
+                        + '&cors=' + encodeURIComponent(conf.cors);
                     (document.body || document.documentElement).appendChild(frame);
                 });
             }
 
-            // Hand the worker a relay once it is already running, for Settings.
-            // A written document may not touch its own container, so the message
-            // goes the way the registration went, through a frame of open.svg.
-            function setWisp(wisp) {
-                WISP = wisp;
-                PX.wisp = wisp;
+            function configMsg() {
+                return { __px: 'config', transport: CONF.transport, wisp: CONF.wisp, cors: CONF.cors };
+            }
+
+            // What the worker said about the transport it was handed. No reply
+            // means the page is not controlled, which says nothing about the
+            // worker; a reply that says so does.
+            function verdict(reply) {
+                if (!reply) return { ok: true };
+                if (!reply.ok) {
+                    return { ok: false, error: reply.error || 'The worker is running but could not start its transport.' };
+                }
+                if (CONF.transport !== TRANSPORT_DEFAULT && reply.transport !== CONF.transport) {
+                    return { ok: false, error: 'This copy of sw.js is older than the page and only knows libcurl.js.' };
+                }
+                return { ok: true };
+            }
+
+            // Hand the worker new transport settings once it is already
+            // running, for Settings. A written document may not touch its own
+            // container, so the message goes the way the registration went,
+            // through a frame of open.svg.
+            function setTransport(next) {
+                if (next.transport && TRANSPORTS.indexOf(next.transport) >= 0) CONF.transport = next.transport;
+                if (typeof next.wisp === 'string') CONF.wisp = next.wisp || WISP_DEFAULT;
+                if (typeof next.cors === 'string') CONF.cors = next.cors;
+                PX.transport = CONF.transport;
+                PX.wisp = CONF.wisp;
+                PX.cors = CONF.cors;
                 try {
-                    if (wisp === WISP_DEFAULT) localStorage.removeItem(WKEY);
-                    else localStorage.setItem(WKEY, wisp);
+                    if (CONF.transport === TRANSPORT_DEFAULT) localStorage.removeItem(TKEY);
+                    else localStorage.setItem(TKEY, CONF.transport);
+                    if (CONF.wisp === WISP_DEFAULT) localStorage.removeItem(WKEY);
+                    else localStorage.setItem(WKEY, CONF.wisp);
+                    if (!CONF.cors) localStorage.removeItem(CKEY);
+                    else localStorage.setItem(CKEY, CONF.cors);
                 } catch (e) { }
                 if (!sw || !HERE) {
                     return Promise.resolve({ ok: false, error: 'There is no proxy here to tell.' });
                 }
-                if (written) return install(wisp);
+                if (written) return install(CONF);
                 return sw.getRegistration(BASE).then(function (reg) {
                     var worker = sw.controller || (reg && reg.active);
                     if (!worker) throw new Error('the worker is not running');
-                    return ask(worker, { __px: 'config', wisp: wisp });
-                }).then(function (reply) {
-                    // No reply means the page is not controlled, which says
-                    // nothing about the worker; a reply that says so does.
-                    if (reply && !reply.ok) {
-                        return { ok: false, error: 'The worker is running but could not load libcurl.js.' };
-                    }
-                    return { ok: true };
-                }).catch(function (err) {
+                    return ask(worker, configMsg());
+                }).then(verdict).catch(function (err) {
                     return { ok: false, error: 'Could not reach ' + BASE + 'sw.js: ' + ((err && err.message) || err) };
                 });
             }
@@ -1687,18 +1723,11 @@ void main() {
                     // controls, and says so: a worker claims frames by scope,
                     // whoever registered it.
                     if (window.__px_installed) return Promise.resolve({ ok: true });
-                    return install(WISP);
+                    return install(CONF);
                 }
                 return sw.register(BASE + 'sw.js', { scope: BASE }).then(active).then(function (reg) {
-                    return ask(sw.controller || reg.active, { __px: 'config', wisp: WISP });
-                }).then(function (reply) {
-                    // No reply means the page is not controlled, which the
-                    // frames do not need; a reply that says so does not.
-                    if (reply && !reply.ok) {
-                        return { ok: false, error: 'The worker is running but could not load libcurl.js.' };
-                    }
-                    return { ok: true };
-                }).catch(function (err) {
+                    return ask(sw.controller || reg.active, configMsg());
+                }).then(verdict).catch(function (err) {
                     return { ok: false, error: 'Could not start ' + BASE + 'sw.js: ' + ((err && err.message) || err) };
                 });
             })();
@@ -2774,15 +2803,97 @@ void main() {
             }
         }
 
-        // The relay libcurl.js dials for every socket. One that has gone away is
-        // the usual reason nothing loads at all, so it can be pointed elsewhere
-        // here. The draft is kept across redraws, which settings does on its own.
+        // How the proxy reaches the web, and the relay or CORS proxy it goes
+        // through. One that has gone away is the usual reason nothing loads at
+        // all, so it can be changed here. Drafts are kept across redraws, which
+        // settings does on its own.
+        const TRANSPORT_OPTIONS = [
+            {
+                id: 'libcurl', name: 'libcurl.js',
+                desc: 'The default. Every connection is tunnelled through a Wisp relay over a WebSocket, so sites see a real browser connection with their own cookies.'
+            },
+            {
+                id: 'epoxy', name: 'epoxy',
+                desc: 'Also tunnels through the Wisp relay, using epoxy-tls instead of libcurl.js. It downloads about 1 MB the first time it is picked.'
+            },
+            {
+                id: 'cors', name: 'CORS proxy',
+                desc: 'No WebSocket relay: every request goes through a CORS proxy you choose. It works where WebSockets are blocked, but cookies don’t reach sites, so logins usually won’t stick. A site’s own WebSockets connect to it directly.'
+            },
+        ];
+        let transportDraft = null;
         let wispDraft = null;
-        let wispNote = '';
+        let corsDraft = null;
+        let transportNote = '';
+        let transportBusy = false;
 
-        function buildWispSection(inner) {
+        async function applyTransport(conf) {
+            transportBusy = true;
+            transportNote = 'Saving…';
+            renderAllSettings();
+            const r = await PX.setTransport(conf);
+            transportBusy = false;
+            transportDraft = null;
+            wispDraft = null;
+            corsDraft = null;
+            const name = TRANSPORT_OPTIONS.find(o => o.id === PX.transport).name;
+            const via = PX.transport === 'cors' ? PX.cors : PX.wisp;
+            transportNote = r.ok
+                ? 'Saved. Sites go out through ' + name + ' (' + via + ') from now on; a tab already open keeps the sockets it has until it is reloaded.'
+                : 'Saved for next time, but the proxy did not take it: ' + (r.error || '');
+            renderAllSettings();
+        }
+
+        function pickTransport(id) {
+            if (transportBusy) return;
+            if (id === (transportDraft || PX.transport)) return;
+            if (id === 'cors' && !PX.cors) {
+                // Nothing to go through yet: ask for the address first.
+                transportDraft = 'cors';
+                transportNote = 'Enter the address of a CORS proxy, then Save.';
+                renderAllSettings();
+                const input = document.querySelector('.settingspage .set-input[data-field="cors"]');
+                if (input) input.focus();
+                return;
+            }
+            transportDraft = null;
+            applyTransport({ transport: id });
+        }
+
+        function buildTransportSection(inner) {
             if (!PROXY_ORIGIN) return;
-            inner.appendChild(settingsSection('Wisp relay'));
+            inner.appendChild(settingsSection('Transport'));
+            const kind = transportDraft || PX.transport;
+
+            TRANSPORT_OPTIONS.forEach(opt => {
+                const row = document.createElement('div');
+                row.className = 'set-option' + (kind === opt.id ? ' selected' : '');
+                row.setAttribute('role', 'radio');
+                row.setAttribute('aria-checked', String(kind === opt.id));
+                row.tabIndex = 0;
+
+                const radio = document.createElement('span');
+                radio.className = 'set-radio';
+
+                const body = document.createElement('div');
+                const name = document.createElement('div');
+                name.className = 'set-name';
+                name.textContent = opt.name;
+                const desc = document.createElement('div');
+                desc.className = 'set-desc';
+                desc.textContent = opt.desc;
+                body.append(name, desc);
+
+                row.append(radio, body);
+                row.addEventListener('click', () => pickTransport(opt.id));
+                row.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickTransport(opt.id); }
+                });
+                inner.appendChild(row);
+            });
+
+            const cors = kind === 'cors';
+            inner.appendChild(settingsSection(cors ? 'CORS proxy' : 'Wisp relay'));
 
             const row = document.createElement('div');
             row.className = 'set-field';
@@ -2790,56 +2901,77 @@ void main() {
             const input = document.createElement('input');
             input.type = 'text';
             input.className = 'set-input';
+            input.dataset.field = cors ? 'cors' : 'wisp';
             input.spellcheck = false;
             input.setAttribute('autocapitalize', 'off');
-            input.placeholder = PX.wispDefault;
-            input.value = wispDraft === null ? (PX.wisp || '') : wispDraft;
-            input.addEventListener('input', () => { wispDraft = input.value; });
+            input.setAttribute('aria-label', cors ? 'CORS proxy address' : 'Wisp relay address');
+            if (cors) {
+                input.placeholder = 'https://cors-proxy.example/?url={url}';
+                input.value = corsDraft === null ? (PX.cors || '') : corsDraft;
+                input.addEventListener('input', () => { corsDraft = input.value; });
+            } else {
+                input.placeholder = PX.wispDefault;
+                input.value = wispDraft === null ? (PX.wisp || '') : wispDraft;
+                input.addEventListener('input', () => { wispDraft = input.value; });
+            }
 
             const save = document.createElement('button');
             save.type = 'button';
             save.className = 'set-btn';
             save.textContent = 'Save';
+            save.disabled = transportBusy;
 
-            const apply = async (value) => {
-                value = (value || '').trim() || PX.wispDefault;
-                let fine = false;
-                try { fine = /^wss?:$/.test(new URL(value).protocol); } catch (e) { }
-                if (!fine) {
+            const apply = (value) => {
+                if (transportBusy) return;
+                value = (value || '').trim();
+                if (cors) {
+                    let fine = false;
+                    try { fine = /^https?:$/.test(new URL(value).protocol); } catch (e) { }
+                    corsDraft = value;
+                    if (!fine) {
+                        transportNote = value
+                            ? 'A CORS proxy address looks like https://host/?url={url}, and ' + value + ' is not one.'
+                            : 'Enter the address of a CORS proxy first.';
+                        renderAllSettings();
+                        return;
+                    }
+                    applyTransport({ transport: 'cors', cors: value });
+                } else {
+                    value = value || PX.wispDefault;
+                    let fine = false;
+                    try { fine = /^wss?:$/.test(new URL(value).protocol); } catch (e) { }
                     wispDraft = value;
-                    wispNote = 'A relay address looks like wss://host/, and ' + value + ' is not one.';
-                    renderAllSettings();
-                    return;
+                    if (!fine) {
+                        transportNote = 'A relay address looks like wss://host/, and ' + value + ' is not one.';
+                        renderAllSettings();
+                        return;
+                    }
+                    applyTransport({ transport: kind, wisp: value });
                 }
-                save.disabled = true;
-                wispDraft = value;
-                wispNote = 'Saving…';
-                const r = await PX.setWisp(value);
-                wispDraft = null;
-                wispNote = r.ok
-                    ? 'Saved. Sites go out through ' + value + ' from now on; a tab already open keeps the sockets it has until it is reloaded.'
-                    : 'Saved for next time, but the proxy did not take it: ' + (r.error || '');
-                renderAllSettings();
             };
             save.addEventListener('click', () => apply(input.value));
             input.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') { e.preventDefault(); apply(input.value); }
             });
+            row.append(input, save);
 
-            const reset = document.createElement('button');
-            reset.type = 'button';
-            reset.className = 'set-btn';
-            reset.textContent = 'Default';
-            reset.disabled = (wispDraft === null ? PX.wisp : wispDraft) === PX.wispDefault;
-            reset.addEventListener('click', () => apply(PX.wispDefault));
-
-            row.append(input, save, reset);
+            if (!cors) {
+                const reset = document.createElement('button');
+                reset.type = 'button';
+                reset.className = 'set-btn';
+                reset.textContent = 'Default';
+                reset.disabled = transportBusy || (wispDraft === null ? PX.wisp : wispDraft) === PX.wispDefault;
+                reset.addEventListener('click', () => apply(PX.wispDefault));
+                row.append(reset);
+            }
             inner.appendChild(row);
 
             const note = document.createElement('div');
             note.className = 'set-note';
-            note.textContent = wispNote
-                || 'Every connection the proxy makes is tunnelled through this relay. The default is ' + PX.wispDefault + '.';
+            note.textContent = transportNote || (cors
+                ? 'Every request goes to this address. Put {url} where the site’s address belongs, as in https://host/?url={url}; '
+                + 'without it the address is added to the end, as cors-anywhere expects (https://host/).'
+                : 'Every connection the proxy makes is tunnelled through this relay. The default is ' + PX.wispDefault + '.');
             inner.appendChild(note);
         }
 
@@ -3053,7 +3185,7 @@ void main() {
             inner.appendChild(title);
 
             buildProxySection(inner);
-            buildWispSection(inner);
+            buildTransportSection(inner);
             buildBlankSection(inner);
             buildFaviconSection(inner);
             buildBackgroundSection(inner);
