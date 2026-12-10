@@ -1040,27 +1040,32 @@
             text-decoration: underline;
         }
 
-        .newtab .nt-share {
-            position: absolute;
-            right: calc(var(--nt) * 0.3);
-            top: calc(var(--nt) * 0.2);
+        /* Share link and bookmark shortcut, at the far end of the tab bar. */
+        #tabbar-share {
+            flex: 0 0 auto;
+            align-self: flex-end;
+            height: 32px;
+            line-height: 32px;
+            margin-left: auto;
+            padding: 0 8px 0 12px;
+            white-space: nowrap;
             color: rgba(255, 255, 255, 0.72);
             font-family: 'Outfit', 'Inter', system-ui, sans-serif;
             font-weight: 700;
-            font-size: max(19px, calc(var(--nt) * 0.4));
+            font-size: 14px;
         }
 
-        .newtab .nt-share a {
+        #tabbar-share a {
             color: inherit;
             text-decoration: none;
             cursor: pointer;
         }
 
-        .newtab .nt-share a:hover {
+        #tabbar-share a:hover {
             text-decoration: underline;
         }
 
-        .newtab .nt-pipe {
+        #tabbar-share .nt-pipe {
             margin-left: 0.55em;
             padding: 0;
             border: 0;
@@ -1070,14 +1075,13 @@
             cursor: pointer;
         }
 
-        .newtab .nt-pipe:hover {
+        #tabbar-share .nt-pipe:hover {
             color: #fff;
         }
 
-        /* The link slides out from behind the pipe. Its width is set in script:
-           the font is a different size at every window size, so the text it has
-           to make room for is a different number of pixels every time. */
-        .newtab .nt-reveal {
+        /* The link slides out from behind the pipe. Its width is set in script,
+           from the width of the text it has to make room for. */
+        #tabbar-share .nt-reveal {
             display: inline-block;
             vertical-align: bottom;
             overflow: hidden;
@@ -1087,7 +1091,7 @@
             transition: width 0.25s ease, opacity 0.25s ease;
         }
 
-        .newtab .nt-reveal a {
+        #tabbar-share .nt-reveal a {
             padding-left: 0.55em;
         }
 
@@ -1458,6 +1462,13 @@ void main() {
         <div id="tabbar">
             <div id="tabs"></div>
             <button id="newtab-btn" class="icon-btn" title="New tab">+</button>
+            <!-- Short link to this page, to pass on to a friend. Both links open
+                 in a tab of the real browser, not a Knoiren tab. -->
+            <div id="tabbar-share">Share with <a id="share-link" href="https://tinu.be/kpb" target="_blank"
+                    rel="noopener">tinu.be/kpb</a><button class="nt-pipe" type="button" aria-expanded="false"
+                    title="Bookmark shortcut">|</button><span class="nt-reveal"><a class="nt-bookmark"
+                        href="https://ltorl.github.io/knoiren-browser" target="_blank" rel="noopener"
+                        tabindex="-1">knoiren</a></span></div>
         </div>
 
         <div id="toolbar">
@@ -2166,7 +2177,9 @@ void main() {
             const cs = getComputedStyle(bar);
             const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
             const btnW = btn ? btn.offsetWidth + 8 : 0;
-            const avail = bar.clientWidth - padX - btnW;
+            const share = document.getElementById('tabbar-share');
+            const shareW = share ? share.offsetWidth : 0;
+            const avail = bar.clientWidth - padX - btnW - shareW;
             return tabsMinWidth(1) <= avail;
         }
 
@@ -2728,46 +2741,7 @@ void main() {
             github.addEventListener('click', openGithub);
             github.addEventListener('auxclick', openGithub);
 
-            // Short link to this page, to pass on to a friend.
-            const share = document.createElement('div');
-            share.className = 'nt-share';
-            const shareLink = document.createElement('a');
-            shareLink.href = 'https://tinu.be/kpb';
-            shareLink.textContent = 'tinu.be/kpb';
-            // The page's own address, left as a plain link so it can be dragged
-            // onto the real browser's bookmarks bar.
-            const siteLink = document.createElement('a');
-            siteLink.className = 'nt-bookmark';
-            siteLink.href = 'https://ltorl.github.io/knoiren-browser';
-            siteLink.textContent = 'knoiren';
-            // It starts tucked away behind the pipe, which slides it out and
-            // back again on every click.
-            const pipe = document.createElement('button');
-            pipe.className = 'nt-pipe';
-            pipe.type = 'button';
-            pipe.textContent = '|';
-            pipe.setAttribute('aria-expanded', 'false');
-            const reveal = document.createElement('span');
-            reveal.className = 'nt-reveal';
-            reveal.appendChild(siteLink);
-            siteLink.tabIndex = -1;
-            pipe.addEventListener('click', () => {
-                const open = !!reveal.style.width && reveal.style.width !== '0px';
-                // The clipped link keeps its own width, so it can be asked for
-                // one every time rather than remembered across a resize.
-                reveal.style.width = open ? '0px' : siteLink.offsetWidth + 'px';
-                reveal.style.opacity = open ? '0' : '1';
-                siteLink.tabIndex = open ? -1 : 0;
-                pipe.setAttribute('aria-expanded', open ? 'false' : 'true');
-            });
-            share.append('Share with ', shareLink, pipe, reveal);
-            // Opens in a tab of the real browser, not a Knoiren tab.
-            shareLink.target = '_blank';
-            shareLink.rel = 'noopener';
-            siteLink.target = '_blank';
-            siteLink.rel = 'noopener';
-
-            nt.append(title, search, links, github, share);
+            nt.append(title, search, links, github);
             tab.panel.appendChild(nt);
             tab.newtabEl = nt;
         }
@@ -4196,6 +4170,25 @@ void main() {
         document.getElementById('btn-forward').addEventListener('click', () => goForward(activeTab()));
         document.getElementById('btn-reload').addEventListener('click', () => reloadTab(activeTab()));
         document.getElementById('newtab-btn').addEventListener('click', () => createTab());
+
+        // The page's own address starts tucked away behind the pipe, which
+        // slides it out and back again on every click. It is left as a plain
+        // link so it can be dragged onto the real browser's bookmarks bar.
+        {
+            const share = document.getElementById('tabbar-share');
+            const pipe = share.querySelector('.nt-pipe');
+            const reveal = share.querySelector('.nt-reveal');
+            const siteLink = share.querySelector('.nt-bookmark');
+            pipe.addEventListener('click', () => {
+                const open = !!reveal.style.width && reveal.style.width !== '0px';
+                // The clipped link keeps its own width, so it can be asked for
+                // one every time rather than remembered across a resize.
+                reveal.style.width = open ? '0px' : siteLink.offsetWidth + 'px';
+                reveal.style.opacity = open ? '0' : '1';
+                siteLink.tabIndex = open ? -1 : 0;
+                pipe.setAttribute('aria-expanded', open ? 'false' : 'true');
+            });
+        }
 
         const urlSuggest = document.getElementById('url-suggest');
         attachSuggestions(urlInput, urlSuggest, (val) => {
