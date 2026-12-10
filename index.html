@@ -2318,7 +2318,7 @@ void main() {
             buildNewtab(tab);
             activateTab(id);
             renderTabs();
-            if (animateOpen) animateTabOpen(tab);
+            if (animateOpen && !opts.quiet) animateTabOpen(tab);
 
             if (opts.url) navigateTab(tab, opts.url);
             return tab;
@@ -2405,9 +2405,91 @@ void main() {
         function activateTab(id) {
             activeId = id;
             tabs.forEach(t => t.panel.classList.toggle('active', t.id === id));
+            // A restored tab loads the first time it is shown, not before.
+            const tab = tabs.find(t => t.id === id);
+            if (tab && tab.pendingUrl && !restoringTabs) {
+                const url = tab.pendingUrl;
+                tab.pendingUrl = null;
+                navigateTab(tab, url);
+            }
             renderTabs();
             syncToolbar();
         }
+
+        // --- Saved tabs ----------------------------------------------------
+        // The open tabs are kept in localStorage and opened again on the next
+        // visit: each one's address, title, icon and pin, and which was active.
+        // Only the active one loads straight away; the rest wait to be clicked.
+        const TABS_KEY = 'knoiren-tabs';
+        let restoringTabs = false;
+        let saveTabsTimer = 0;
+
+        function savedUrl(tab) {
+            const url = tab.pendingUrl || tab.url || '';
+            return /^(https?|knoiren):/i.test(url) ? url : '';
+        }
+
+        function saveTabs() {
+            clearTimeout(saveTabsTimer);
+            saveTabsTimer = 0;
+            if (restoringTabs || !tabs.length) return;
+            const list = tabs.map(t => {
+                const url = savedUrl(t);
+                const entry = { url, title: url ? (t.title || '') : '' };
+                // Icons written into the page are left out: some are large, and
+                // the address brings them back anyway.
+                if (url && typeof t.favicon === 'string' && !/^data:/i.test(t.favicon) && t.favicon.length < 2048) {
+                    entry.favicon = t.favicon;
+                }
+                if (t.pinned) entry.pinned = true;
+                return entry;
+            });
+            const active = Math.max(0, tabs.findIndex(t => t.id === activeId));
+            try { localStorage.setItem(TABS_KEY, JSON.stringify({ active, tabs: list })); } catch (e) { }
+        }
+
+        function scheduleSaveTabs() {
+            if (restoringTabs || saveTabsTimer) return;
+            saveTabsTimer = setTimeout(saveTabs, 400);
+        }
+
+        function restoredIcon(url, saved) {
+            if (SETTINGS_RE.test(url)) return SETTINGS_ICON;
+            const page = url.match(WEBPAGE_RE);
+            if (page) return WEBPAGES[page[1].toLowerCase()].icon;
+            return saved || NO_ICON;
+        }
+
+        // Opens the saved tabs. False when there were none to open.
+        function restoreTabs() {
+            let saved = null;
+            try { saved = JSON.parse(localStorage.getItem(TABS_KEY) || 'null'); } catch (e) { }
+            if (!saved || !Array.isArray(saved.tabs) || !saved.tabs.length) return false;
+
+            restoringTabs = true;
+            let active = null;
+            saved.tabs.forEach((s, i) => {
+                if (!s || typeof s !== 'object') return;
+                const tab = createTab({ quiet: true });
+                if (!tab) return;
+                const url = typeof s.url === 'string' && /^(https?|knoiren):/i.test(s.url) ? s.url : '';
+                if (url) {
+                    tab.pendingUrl = url;
+                    tab.url = url;
+                    tab.title = s.title || url;
+                    tab.favicon = restoredIcon(url, s.favicon);
+                }
+                tab.pinned = !!s.pinned;
+                if (i === saved.active) active = tab;
+            });
+            restoringTabs = false;
+            if (!tabs.length) return false;
+            reorderPinned();
+            activateTab((active || tabs[tabs.length - 1]).id);
+            return true;
+        }
+
+        window.addEventListener('pagehide', () => { if (saveTabsTimer) saveTabs(); });
 
         function buildTabEl(tab) {
             const el = document.createElement('div');
@@ -2648,6 +2730,7 @@ void main() {
                 if (ref === node) { ref = ref.nextSibling; }
                 else { tabsEl.insertBefore(node, ref); }
             }
+            scheduleSaveTabs();
         }
 
         // ---- Background ---------------------------------------------------
@@ -4489,10 +4572,13 @@ void main() {
             startBackground();
             renderBookmarks();
             initProxy();
-            const first = createTab();
+            const restored = restoreTabs();
             // ?url=https://example.com on the launcher opens it right away.
             const want = PX.here && PX.here.searchParams.get('url');
-            if (want && first) navigateTab(first, want);
+            if (!restored || want) {
+                const first = createTab();
+                if (want && first) navigateTab(first, want);
+            }
         }
     </script>
 
