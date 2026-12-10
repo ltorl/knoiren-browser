@@ -659,6 +659,51 @@
             min-width: 0;
         }
 
+        .set-switch {
+            display: inline-flex;
+            align-items: center;
+            align-self: flex-start;
+            gap: 10px;
+            padding: 2px 4px;
+            border: 0;
+            background: none;
+            color: var(--text);
+            font: inherit;
+            font-size: 0.86rem;
+            cursor: pointer;
+        }
+
+        .set-track {
+            position: relative;
+            flex: 0 0 auto;
+            width: 34px;
+            height: 20px;
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.16);
+            transition: background 0.15s ease;
+        }
+
+        .set-track::after {
+            content: '';
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: var(--muted);
+            transition: transform 0.15s ease, background 0.15s ease;
+        }
+
+        .set-switch[aria-checked="true"] .set-track {
+            background: rgba(69, 162, 158, 0.55);
+        }
+
+        .set-switch[aria-checked="true"] .set-track::after {
+            transform: translateX(14px);
+            background: #66fcf1;
+        }
+
         .set-status {
             display: flex;
             align-items: center;
@@ -2887,6 +2932,7 @@ void main() {
         let corsDraft = null;
         let transportNote = '';
         let transportBusy = false;
+        let transportNoteTimer = 0;
 
         async function applyTransport(conf) {
             transportBusy = true;
@@ -2901,6 +2947,19 @@ void main() {
                 ? 'Saved.'
                 : 'Saved for next time, but the proxy did not take it: ' + (r.error || '');
             renderAllSettings();
+            // "Saved." goes after a second. The note is taken out in place
+            // rather than by a redraw, which would lose the cursor in a field.
+            clearTimeout(transportNoteTimer);
+            if (r.ok) {
+                transportNoteTimer = setTimeout(() => {
+                    if (transportNote !== 'Saved.') return;
+                    transportNote = '';
+                    document.querySelectorAll('.settingspage .set-note[data-transport-note]').forEach(n => {
+                        if (n.dataset.transportNote) n.textContent = n.dataset.transportNote;
+                        else n.remove();
+                    });
+                }, 1000);
+            }
         }
 
         function pickTransport(id) {
@@ -2909,7 +2968,7 @@ void main() {
             if (id === 'cors' && !PX.cors) {
                 // Nothing to go through yet: ask for the address first.
                 transportDraft = 'cors';
-                transportNote = 'Enter the address of a CORS proxy, then Save.';
+                transportNote = '';
                 renderAllSettings();
                 const input = document.querySelector('.settingspage .set-input[data-field="cors"]');
                 if (input) input.focus();
@@ -3022,13 +3081,15 @@ void main() {
             }
             inner.appendChild(row);
 
-            const noteText = transportNote || (cors
+            const fallback = cors
                 ? 'Every request goes to this address. Put {url} where the site’s address belongs, as in https://host/?url={url}; '
                 + 'without it the address is added to the end, as cors-anywhere expects (https://host/).'
-                : '');
+                : '';
+            const noteText = transportNote || fallback;
             if (noteText) {
                 const note = document.createElement('div');
                 note.className = 'set-note';
+                note.dataset.transportNote = fallback;
                 note.textContent = noteText;
                 inner.appendChild(note);
             }
@@ -3052,6 +3113,21 @@ void main() {
 
         // Re-runs the favicon refresh at the end of this file. The icon can be
         // left stale by a browser that fetched it before the page was written.
+        // Cloaked, the window's title is "New tab", like a browser's own empty
+        // tab. Turned off, it says what it is.
+        const CLOAK_KEY = 'knoiren-uncloaked';
+        let cloaked = true;
+        try { cloaked = localStorage.getItem(CLOAK_KEY) !== '1'; } catch (e) { }
+        function setCloaked(on) {
+            cloaked = !!on;
+            try {
+                if (cloaked) localStorage.removeItem(CLOAK_KEY);
+                else localStorage.setItem(CLOAK_KEY, '1');
+            } catch (e) { }
+            document.title = cloaked ? 'New tab' : 'knoiren';
+        }
+        if (!cloaked) document.title = 'knoiren';
+
         function buildFaviconSection(inner) {
             inner.appendChild(settingsSection('Favicon'));
 
@@ -3066,6 +3142,22 @@ void main() {
             });
             row.appendChild(btn);
             inner.appendChild(row);
+
+            const sw = document.createElement('button');
+            sw.type = 'button';
+            sw.className = 'set-switch';
+            sw.setAttribute('role', 'switch');
+            sw.setAttribute('aria-checked', String(!cloaked));
+            const track = document.createElement('span');
+            track.className = 'set-track';
+            const label = document.createElement('span');
+            label.textContent = 'Turn off cloaking';
+            sw.append(track, label);
+            sw.addEventListener('click', () => {
+                setCloaked(!cloaked);
+                renderAllSettings();
+            });
+            inner.appendChild(sw);
         }
 
         // A second copy of the browser in an about:blank window, which carries no
@@ -3094,7 +3186,8 @@ void main() {
 
             const note = document.createElement('div');
             note.className = 'set-note' + (blankNote ? ' set-warn' : '');
-            note.textContent = blankNote || 'Opens this page again in an about:blank window. This will hide the page from extentions';
+            note.style.whiteSpace = 'pre-line';
+            note.textContent = blankNote || 'Opens this page again in an about:blank window.\nThis will hide the page from extentions';
             inner.appendChild(note);
         }
 
