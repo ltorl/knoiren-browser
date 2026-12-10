@@ -70,10 +70,12 @@ npx @mercuryworkshop/wisp-js
 
 Then enter `ws://localhost:5001` in the settings page.
 
-other public wisps for settings page (if anura.pro is blocked):
+<br>
+
+#### other public wisps for settings page (if boxcasa.net is blocked):
 ```
 wss://girlspreples.org/wi/
-wss://boxcasa.net/wi/
+wss://anura.pro/
 wss://api.scvmath.org/wi/
 wss://shop.kristenblackburnvolleyballcamps.com/wi/
 wss://learn.southpadreislandkiteboarding.com/wi/
