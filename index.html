@@ -646,6 +646,19 @@
             margin-top: 3px;
         }
 
+        .set-pair {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+        }
+
+        .set-col {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            min-width: 0;
+        }
+
         .set-status {
             display: flex;
             align-items: center;
@@ -2861,15 +2874,12 @@ void main() {
         const TRANSPORT_OPTIONS = [
             {
                 id: 'libcurl', name: 'libcurl.js',
-                desc: 'The default. Every connection is tunnelled through a Wisp relay over a WebSocket, so sites see a real browser connection with their own cookies.'
             },
             {
                 id: 'epoxy', name: 'epoxy',
-                desc: 'Also tunnels through the Wisp relay, using epoxy-tls instead of libcurl.js. It downloads about 1 MB the first time it is picked.'
             },
             {
                 id: 'cors', name: 'CORS proxy',
-                desc: 'No WebSocket relay: every request goes through a CORS proxy you choose. It works where WebSockets are blocked, but cookies don’t reach sites, so logins usually won’t stick. A site’s own WebSockets connect to it directly.'
             },
         ];
         let transportDraft = null;
@@ -2887,10 +2897,8 @@ void main() {
             transportDraft = null;
             wispDraft = null;
             corsDraft = null;
-            const name = TRANSPORT_OPTIONS.find(o => o.id === PX.transport).name;
-            const via = PX.transport === 'cors' ? PX.cors : PX.wisp;
             transportNote = r.ok
-                ? 'Saved. Sites go out through ' + name + ' (' + via + ') from now on; a tab already open keeps the sockets it has until it is reloaded.'
+                ? 'Saved.'
                 : 'Saved for next time, but the proxy did not take it: ' + (r.error || '');
             renderAllSettings();
         }
@@ -2930,10 +2938,7 @@ void main() {
                 const name = document.createElement('div');
                 name.className = 'set-name';
                 name.textContent = opt.name;
-                const desc = document.createElement('div');
-                desc.className = 'set-desc';
-                desc.textContent = opt.desc;
-                body.append(name, desc);
+                body.append(name);
 
                 row.append(radio, body);
                 row.addEventListener('click', () => pickTransport(opt.id));
@@ -3017,13 +3022,16 @@ void main() {
             }
             inner.appendChild(row);
 
-            const note = document.createElement('div');
-            note.className = 'set-note';
-            note.textContent = transportNote || (cors
+            const noteText = transportNote || (cors
                 ? 'Every request goes to this address. Put {url} where the site’s address belongs, as in https://host/?url={url}; '
                 + 'without it the address is added to the end, as cors-anywhere expects (https://host/).'
-                : 'Every connection the proxy makes is tunnelled through this relay. The default is ' + PX.wispDefault + '.');
-            inner.appendChild(note);
+                : '');
+            if (noteText) {
+                const note = document.createElement('div');
+                note.className = 'set-note';
+                note.textContent = noteText;
+                inner.appendChild(note);
+            }
         }
 
         // sw.js's diagnostics page, in a tab of its own (knoiren://diagnostics).
@@ -3040,13 +3048,6 @@ void main() {
             btn.addEventListener('click', () => openWebpage('diagnostics'));
             row.appendChild(btn);
             inner.appendChild(row);
-
-            const note = document.createElement('div');
-            note.className = 'set-note';
-            note.textContent = 'If sites won’t load, this checks each step on this device and network '
-                + '(the relay, uploads, and real requests) and says how long each one took. It takes up to two minutes; '
-                + 'reload the tab to run it again.';
-            inner.appendChild(note);
         }
 
         // Re-runs the favicon refresh at the end of this file. The icon can be
@@ -3258,14 +3259,23 @@ void main() {
             title.textContent = 'Settings';
             inner.appendChild(title);
 
-            buildProxySection(inner);
-            buildTransportSection(inner);
-            buildDiagnosticsSection(inner);
-            buildBlankSection(inner);
-            buildFaviconSection(inner);
+            // Open in about:blank and Favicon share a row, one column each.
+            const pair = document.createElement('div');
+            pair.className = 'set-pair';
+            const left = document.createElement('div');
+            const right = document.createElement('div');
+            left.className = right.className = 'set-col';
+            pair.append(left, right);
+            inner.appendChild(pair);
+            buildBlankSection(left);
+            buildFaviconSection(right);
+
             buildBackgroundSection(inner);
             buildWindowSection(inner);
             buildMutedSection(inner);
+            buildProxySection(inner);
+            buildTransportSection(inner);
+            buildDiagnosticsSection(inner);
         }
 
         // Settings state is global, so every open settings tab has to be redrawn.
