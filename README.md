@@ -89,6 +89,13 @@ In CORS mode the browser won't let the proxy send cookies or headers like `Refer
 Sites' own WebSockets connect directly from your browser instead of going through a relay.
 
 <br>
+
+### "Relay not answering"
+
+Every site shows this when the wisp relay can't be reached, or when something on the network accepts the WebSocket and then holds it (common with school web filters and inspecting proxies).
+Try another relay, or switch to the `CORS proxy` transport, which doesn't use WebSockets at all.
+
+<br>
 <br>
 <br>
 <br>

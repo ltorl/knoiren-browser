@@ -92,16 +92,88 @@ async function upstreamFetch(url, init) {
   const t = await upstream();
   const ctrl = new AbortController();
   let timer;
-  const timeout = new Promise((_, fail) => {
+  let checkTimer;
+  let settled = false;
+  const fail = new Promise((_, reject) => {
     timer = setTimeout(() => {
       ctrl.abort();
-      fail(new Error('aborted: no response in time'));
+      reject(new Error('aborted: no response in time'));
     }, UPSTREAM_TIMEOUT_MS);
+    // Still waiting: make sure the relay is there at all -- see checkRelay().
+    if (t.relay) {
+      checkTimer = setTimeout(async () => {
+        const r = await checkRelay(t.relay);
+        if (settled || r.ok) return;
+        if (t.recover) t.recover();
+        ctrl.abort();
+        reject(new RelayError(t.relay, r.why));
+      }, RELAY_CHECK_AFTER_MS);
+    }
   });
   try {
-    return await Promise.race([t.fetch(url, { ...init, signal: ctrl.signal }), timeout]);
+    return await Promise.race([t.fetch(url, { ...init, signal: ctrl.signal }), fail]);
   } finally {
+    settled = true;
     clearTimeout(timer);
+    clearTimeout(checkTimer);
+  }
+}
+
+// ---------------------------------------------------------------- relay check
+//
+// A relay that is refused fails a request at once, but one whose WebSocket is
+// accepted and then held -- by the filters and inspecting proxies on school
+// and work networks, or a relay that has hung -- never fails at all: neither
+// libcurl.js nor epoxy notices, and every site waits out the whole timeout as
+// "Site timed out". A Wisp relay speaks first, the moment a WebSocket opens, so
+// a request still waiting after a few seconds has the relay tried on a
+// WebSocket of its own, and one that stays quiet fails the request with the
+// reason instead.
+const RELAY_CHECK_AFTER_MS = 5000;
+const RELAY_CHECK_MS = 8000;
+let relayCheck = null;
+
+function checkRelay(url) {
+  const c = relayCheck;
+  if (c && c.url === url && (c.result === null || Date.now() - c.at < (c.result.ok ? 30000 : 3000))) {
+    return c.promise;
+  }
+  const entry = { url, at: Date.now(), result: null, promise: null };
+  entry.promise = new Promise((resolve) => {
+    let ws;
+    let opened = false;
+    let timer = null;
+    const finish = (result) => {
+      if (entry.result) return;
+      entry.result = result;
+      entry.at = Date.now();
+      clearTimeout(timer);
+      try { ws.close(); } catch (err) {}
+      resolve(result);
+    };
+    try { ws = new WebSocket(url); } catch (err) { finish({ ok: false, why: 'invalid' }); return; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { opened = true; };
+    ws.onmessage = () => finish({ ok: true });
+    ws.onerror = ws.onclose = () => finish({ ok: false, why: opened ? 'closed' : 'refused' });
+    timer = setTimeout(() => finish({ ok: false, why: opened ? 'silent' : 'hung' }), RELAY_CHECK_MS);
+  });
+  relayCheck = entry;
+  return entry.promise;
+}
+
+const RELAY_WHY = {
+  invalid: (u) => `${u} is not a WebSocket address.`,
+  refused: (u) => `Could not connect to the Wisp relay ${u}. It may be down, or blocked on this network.`,
+  closed: (u) => `The Wisp relay ${u} closed the connection as soon as it opened.`,
+  hung: (u) => `The connection to the Wisp relay ${u} never opened. Something on this network, such as a web filter or proxy, may be holding it.`,
+  silent: (u) => `The Wisp relay ${u} accepted the connection but never answered. Something on this network, such as a web filter or proxy, may be holding WebSocket traffic.`,
+};
+
+class RelayError extends Error {
+  constructor(url, why) {
+    super(RELAY_WHY[why](url) + '\n\nTry another relay, or the CORS proxy transport, in Settings.');
+    this.name = 'RelayError';
   }
 }
 
@@ -138,6 +210,17 @@ async function libcurlTransport(wisp) {
   await libcurl.load_wasm(CONFIG.wasm);
   const session = new libcurl.HTTPSession();
   return {
+    relay: wisp,
+    // A relay connection that never got going is kept and reused by every
+    // later socket, so a failed one is dropped for the next request to retry.
+    recover() {
+      const conns = (libcurl.wisp && libcurl.wisp.wisp_connections) || {};
+      for (const key of Object.keys(conns)) {
+        if (conns[key].connected) continue;
+        try { conns[key].ws.close(); } catch (err) {}
+        delete conns[key];
+      }
+    },
     fetch: (url, init) => session.fetch(url, init),
     socket(url, protocols, headers) {
       const s = bridgeSocket();
@@ -191,6 +274,11 @@ async function epoxyTransport(wisp) {
   opts.udp_extension_required = false;
   const client = new E.EpoxyClient(wisp, opts);
   return {
+    relay: wisp,
+    // A fresh relay connection for the next request, in place of a held one.
+    recover() {
+      try { client.replace_stream_provider().catch(() => {}); } catch (err) {}
+    },
     async fetch(url, init) {
       const { signal, ...rest } = init;
       const r = await client.fetch(url, {
@@ -3035,6 +3123,7 @@ async function proxyUpstream(event, request, self_, target, refUp) {
         method, headers, body, redirect: 'manual', credentials: 'omit',
       });
     } catch (err) {
+      if (err instanceof RelayError) return errorPage(502, 'Relay not answering', `${target.href}\n${err.message}`);
       const timedOut = /abort/i.test(errText(err));
       return errorPage(timedOut ? 504 : 502, timedOut ? 'Site timed out' : 'Could not reach site',
         `${target.href}\n${timedOut ? `No response within ${UPSTREAM_TIMEOUT_MS / 1000}s.` : errText(err)}`);
@@ -3302,7 +3391,11 @@ self.addEventListener('message', (event) => {
       // download of the wasm is not a failure.
       let error = '';
       await Promise.race([
-        upstream().then(() => {}, (err) => { error = transportError(err); }),
+        upstream().then(async (t) => {
+          if (!t.relay) return;
+          const r = await checkRelay(t.relay);
+          if (!r.ok) error = new RelayError(t.relay, r.why).message;
+        }, (err) => { error = transportError(err); }),
         new Promise((r) => setTimeout(r, 6000)),
       ]);
       if (source) {
