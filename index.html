@@ -1040,12 +1040,47 @@
             text-decoration: underline;
         }
 
+        /* Shows the share link full screen, just left of the share link. */
+        #enlarge-btn {
+            align-self: center;
+            width: 30px;
+            height: 30px;
+            margin-left: auto;
+            border-radius: 50%;
+        }
+
+        #enlarge-btn img {
+            width: 20px;
+            height: 20px;
+        }
+
+        /* The share link as large as the window allows, to read across a room. */
+        #share-big {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #000;
+            color: #fff;
+            font-family: 'Outfit', 'Inter', system-ui, sans-serif;
+            font-weight: 700;
+            font-size: min(16vw, 60vh);
+            white-space: nowrap;
+            cursor: zoom-out;
+            user-select: text;
+        }
+
+        #share-big[hidden] {
+            display: none;
+        }
+
         /* Share link and bookmark shortcut, at the far end of the tab bar. */
         #tabbar-share {
             flex: 0 0 auto;
             align-self: center;
-            margin-left: auto;
-            padding: 0 8px 0 12px;
+            padding: 0 8px 0 4px;
             white-space: nowrap;
             color: rgba(255, 255, 255, 0.72);
             font-family: 'Outfit', 'Inter', system-ui, sans-serif;
@@ -1460,6 +1495,7 @@ void main() {
         <div id="tabbar">
             <div id="tabs"></div>
             <button id="newtab-btn" class="icon-btn" title="New tab">+</button>
+            <button id="enlarge-btn" class="icon-btn" title="Show share link full screen"></button>
             <!-- Short link to this page, to pass on to a friend. Both links open
                  in a tab of the real browser, not a Knoiren tab. -->
             <div id="tabbar-share">Share with <a id="share-link" href="https://tinu.be/kpb" target="_blank"
@@ -1844,6 +1880,12 @@ void main() {
         };
         const WEBPAGE_RE = new RegExp('^knoiren://(' + Object.keys(WEBPAGES).join('|') + ')/?$', 'i');
 
+        const ENLARGE_ICON = 'data:image/svg+xml,' + encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e8e8e8" ' +
+            'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>' +
+            '</svg>'
+        );
         const SETTINGS_ICON = 'data:image/svg+xml,' + encodeURIComponent(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e8e8e8" ' +
             'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
@@ -2176,7 +2218,8 @@ void main() {
             const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
             const btnW = btn ? btn.offsetWidth + 8 : 0;
             const share = document.getElementById('tabbar-share');
-            const shareW = share ? share.offsetWidth : 0;
+            const enlarge = document.getElementById('enlarge-btn');
+            const shareW = (share ? share.offsetWidth : 0) + (enlarge ? enlarge.offsetWidth : 0);
             const avail = bar.clientWidth - padX - btnW - shareW;
             return tabsMinWidth(1) <= avail;
         }
@@ -4249,6 +4292,24 @@ void main() {
         btnForward.appendChild(imgEl(ICON_FWD));
         document.getElementById('btn-reload').appendChild(imgEl(ICON_RELOAD));
         starBtn.appendChild(imgEl(STAR_OFF));
+
+        // Enlarge shows the share link over the whole window, as big as it
+        // fits. A click anywhere or Esc puts it away.
+        {
+            const btn = document.getElementById('enlarge-btn');
+            btn.appendChild(imgEl(ENLARGE_ICON));
+            const big = document.createElement('div');
+            big.id = 'share-big';
+            big.hidden = true;
+            big.textContent = 'tinu.be/kpb';
+            big.title = 'Click or press Esc to close';
+            document.body.appendChild(big);
+            btn.addEventListener('click', () => { big.hidden = false; });
+            big.addEventListener('click', () => { big.hidden = true; });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && !big.hidden) big.hidden = true;
+            });
+        }
 
         // Browsers without overflow: clip still let a page inside a tab scroll this
         // document (and #content) sideways; snap them back.
