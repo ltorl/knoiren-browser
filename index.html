@@ -1360,14 +1360,24 @@
          two layers of itself, seeded at random each launch and advanced by a
          clock that never wraps, so it drifts forever without repeating. -->
     <script type="x-shader/x-fragment" id="bg-frag">
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 
 uniform vec2  uRes;
 uniform float uTime;
 uniform vec2  uSeed;
 
+// No sin(): the usual fract(sin(x) * 43758.5) hash needs sin() to be exact
+// for arguments in the hundreds of thousands, and the GPUs in Chromebooks
+// (Mali, PowerVR, small Intel parts) are not, so the field turns to blocks
+// and static there. This one is only multiplies and fract.
 float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 float vnoise(vec2 p) {
@@ -2583,14 +2593,21 @@ void main() {
             const uRes = gl.getUniformLocation(prog, 'uRes');
             const uTime = gl.getUniformLocation(prog, 'uTime');
             const uSeed = gl.getUniformLocation(prog, 'uSeed');
-            gl.uniform2f(uSeed, Math.random() * 100, Math.random() * 100);
+            // Small, so the noise inputs stay where a GPU's floats are exact.
+            gl.uniform2f(uSeed, Math.random() * 16, Math.random() * 16);
 
             // Half resolution: the field holds no detail finer than that, and
-            // the upscale is the softness the look wants anyway.
+            // the upscale is the softness the look wants anyway. A GPU that
+            // cannot keep up (a slow Chromebook) is stepped down further, since
+            // a stuttering background looks worse than a softer one and the
+            // time it eats is time the proxy does not get.
+            const SCALES = [0.5, 0.35, 0.25, 0.18];
+            let scaleAt = 0;
             let w = 0, h = 0;
             const size = () => {
-                const nw = Math.max(2, Math.round(canvas.clientWidth * 0.5));
-                const nh = Math.max(2, Math.round(canvas.clientHeight * 0.5));
+                const k = SCALES[scaleAt];
+                const nw = Math.max(2, Math.round(canvas.clientWidth * k));
+                const nh = Math.max(2, Math.round(canvas.clientHeight * k));
                 if (nw === w && nh === h) return;
                 w = nw; h = nh;
                 canvas.width = w;
@@ -2600,11 +2617,24 @@ void main() {
             };
 
             let clock = 0, last = 0, raf = 0;
+            // Frame gaps over a stretch of running frames: a mostly slow
+            // stretch steps the resolution down.
+            let slow = 0, counted = 0;
             const frame = (now) => {
                 raf = 0;
                 // Only the gap between frames is added, so a pause and a
                 // backgrounded window leave no jump behind them.
-                if (last) clock += Math.min(now - last, 100) / 1000;
+                if (last) {
+                    const gap = now - last;
+                    clock += Math.min(gap, 100) / 1000;
+                    if (gap < 250 && scaleAt < SCALES.length - 1) {
+                        if (gap > 34) slow++;
+                        if (++counted >= 40) {
+                            if (slow > counted / 2) { scaleAt++; w = 0; }
+                            slow = counted = 0;
+                        }
+                    }
+                }
                 last = now;
                 size();
                 gl.uniform1f(uTime, clock);

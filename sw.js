@@ -8,7 +8,7 @@
 // URLs keep proxy.js's shape: <this directory>__px/<absolute upstream URL>.
 
 // Shown by the diagnostics page, to tell which copy of this file is running.
-const SW_BUILD = '2026-12-10.4';
+const SW_BUILD = '2026-12-10.5';
 
 const CONFIG = {
   transport: 'libcurl',
@@ -3607,6 +3607,18 @@ button{margin-top:8px;padding:8px 16px;border-radius:8px;border:1px solid #45a29
     const r = await probe(url, 15000);
     add(label, r, !/first message/.test(r));
   }
+  // What draws the new-tab background.
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    if (!gl) add('graphics', 'no WebGL, so the new-tab background is a still', true);
+    else {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const gpu = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+      const bits = hp && hp.precision;
+      add('graphics', gpu + ', shader floats ' + (bits ? bits + ' bits' : 'low precision only'), !(bits >= 23));
+    }
+  } catch (e) { add('graphics', 'check failed: ' + e, true); }
   add('page checks done', new Date().toISOString());
   wait.remove();
   document.getElementById('copy').disabled = false;
