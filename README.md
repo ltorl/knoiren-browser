@@ -95,6 +95,8 @@ Sites' own WebSockets connect directly from your browser instead of going throug
 Every site shows this when the wisp relay can't be reached, or when something on the network accepts the WebSocket and then holds it (common with school web filters and inspecting proxies).
 Try another relay, or switch to the `CORS proxy` transport, which doesn't use WebSockets at all.
 
+If sites still won't load, **Settings → Diagnostics** (or `knoiren://diagnostics`) times each step on that device and network, and has a button to copy the results.
+
 <br>
 <br>
 <br>

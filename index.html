@@ -1816,6 +1816,12 @@ void main() {
                 icon: MUSIC_ICON,
                 src: 'https://raw.githubusercontent.com/ltorl/openify-music/refs/heads/main/index.html',
             },
+            // Served by sw.js itself, so it is loaded rather than written.
+            diagnostics: {
+                title: 'Diagnostics',
+                get icon() { return SETTINGS_ICON; },
+                url: () => PROXY_ORIGIN + '/__px_diag?' + Date.now(),
+            },
         };
         const WEBPAGE_RE = new RegExp('^knoiren://(' + Object.keys(WEBPAGES).join('|') + ')/?$', 'i');
 
@@ -2975,6 +2981,29 @@ void main() {
             inner.appendChild(note);
         }
 
+        // sw.js's diagnostics page, in a tab of its own (knoiren://diagnostics).
+        function buildDiagnosticsSection(inner) {
+            if (!PROXY_ORIGIN) return;
+            inner.appendChild(settingsSection('Diagnostics'));
+
+            const row = document.createElement('div');
+            row.className = 'set-field';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'set-btn';
+            btn.textContent = 'Run diagnostics';
+            btn.addEventListener('click', () => openWebpage('diagnostics'));
+            row.appendChild(btn);
+            inner.appendChild(row);
+
+            const note = document.createElement('div');
+            note.className = 'set-note';
+            note.textContent = 'If sites won’t load, this checks each step on this device and network '
+                + '(the relay, uploads, and real requests) and says how long each one took. It takes up to two minutes; '
+                + 'reload the tab to run it again.';
+            inner.appendChild(note);
+        }
+
         // Re-runs the favicon refresh at the end of this file. The icon can be
         // left stale by a browser that fetched it before the page was written.
         function buildFaviconSection(inner) {
@@ -3186,6 +3215,7 @@ void main() {
 
             buildProxySection(inner);
             buildTransportSection(inner);
+            buildDiagnosticsSection(inner);
             buildBlankSection(inner);
             buildFaviconSection(inner);
             buildBackgroundSection(inner);
@@ -3268,6 +3298,10 @@ void main() {
             else tab.panel.appendChild(frame);
             tab.pageEl = frame;
             tab.pageKey = key;
+            if (WEBPAGES[key].url) {
+                frame.src = WEBPAGES[key].url();
+                return;
+            }
 
             const write = (text) => {
                 // The frame is still about:blank, so this document is ours to

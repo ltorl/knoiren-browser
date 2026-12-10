@@ -7,6 +7,9 @@
 //
 // URLs keep proxy.js's shape: <this directory>__px/<absolute upstream URL>.
 
+// Shown by the diagnostics page, to tell which copy of this file is running.
+const SW_BUILD = '2026-12-10.3';
+
 const CONFIG = {
   transport: 'libcurl',
   wisp: 'wss://anura.pro/',
@@ -128,7 +131,10 @@ async function upstreamFetch(url, init) {
 // "Site timed out". A Wisp relay speaks first, the moment a WebSocket opens, so
 // a request still waiting after a few seconds has the relay tried on a
 // WebSocket of its own, and one that stays quiet fails the request with the
-// reason instead.
+// reason instead. Some filters let the relay's greeting through but hold what
+// the browser sends, so the check also asks the relay for a stream to
+// "invalid." (a name that never resolves), which it refuses at once: an answer
+// means traffic gets through both ways.
 const RELAY_CHECK_AFTER_MS = 5000;
 const RELAY_CHECK_MS = 8000;
 let relayCheck = null;
@@ -152,11 +158,24 @@ function checkRelay(url) {
       resolve(result);
     };
     try { ws = new WebSocket(url); } catch (err) { finish({ ok: false, why: 'invalid' }); return; }
+    let greeted = false;
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => { opened = true; };
-    ws.onmessage = () => finish({ ok: true });
+    ws.onmessage = (e) => {
+      if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 5) return;
+      const stream = new DataView(e.data).getUint32(1, true);
+      if (stream === 0 && !greeted) {
+        greeted = true;
+        const host = new TextEncoder().encode('invalid.');
+        const connect = new Uint8Array(3 + host.length);
+        connect[0] = 0x01;
+        connect[1] = 80;
+        connect.set(host, 3);
+        try { ws.send(wispPacket(0x01, 1, connect)); } catch (err) {}
+      } else if (stream === 1) finish({ ok: true });
+    };
     ws.onerror = ws.onclose = () => finish({ ok: false, why: opened ? 'closed' : 'refused' });
-    timer = setTimeout(() => finish({ ok: false, why: opened ? 'silent' : 'hung' }), RELAY_CHECK_MS);
+    timer = setTimeout(() => finish({ ok: false, why: !opened ? 'hung' : greeted ? 'oneway' : 'silent' }), RELAY_CHECK_MS);
   });
   relayCheck = entry;
   return entry.promise;
@@ -168,6 +187,7 @@ const RELAY_WHY = {
   closed: (u) => `The Wisp relay ${u} closed the connection as soon as it opened.`,
   hung: (u) => `The connection to the Wisp relay ${u} never opened. Something on this network, such as a web filter or proxy, may be holding it.`,
   silent: (u) => `The Wisp relay ${u} accepted the connection but never answered. Something on this network, such as a web filter or proxy, may be holding WebSocket traffic.`,
+  oneway: (u) => `The Wisp relay ${u} answers, but nothing sent to it gets through. Something on this network, such as a web filter or proxy, may be holding WebSocket traffic going out.`,
 };
 
 class RelayError extends Error {
@@ -3344,6 +3364,182 @@ async function openSocket(event, msg, port) {
   };
 }
 
+// ---------------------------------------------------------------- diagnostics
+//
+// <base>__px_diag runs the proxy's steps one at a time and reports how long
+// each took, for working out why sites won't load on a given device and
+// network. Settings opens it; the page streams its lines as they finish.
+
+const DIAG_PATH = BASE + '__px_diag';
+
+function wispPacket(type, stream, payload) {
+  const out = new Uint8Array(5 + payload.length);
+  out[0] = type;
+  new DataView(out.buffer).setUint32(1, stream, true);
+  out.set(payload, 5);
+  return out;
+}
+
+// One Wisp stream opened on a WebSocket of its own: connect to host:port,
+// send `payload`, and time the relay's greeting and the first answer on the
+// stream. Shows whether data from this device reaches the relay at all.
+function wispRoundTrip(relay, host, port, payload, limit) {
+  return new Promise((resolve) => {
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const out = { open: null, greeting: null, reply: null, error: null };
+    let ws;
+    let timer;
+    let done = false;
+    const finish = (error) => {
+      if (done) return;
+      done = true;
+      if (error && !out.error) out.error = error;
+      clearTimeout(timer);
+      try { ws.close(); } catch (err) {}
+      resolve(out);
+    };
+    try { ws = new WebSocket(relay); } catch (err) { finish(errText(err)); return; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { out.open = ms(); };
+    ws.onerror = () => finish('WebSocket error');
+    ws.onclose = (e) => finish(`WebSocket closed (code ${e.code})`);
+    ws.onmessage = (e) => {
+      const b = new Uint8Array(e.data);
+      if (b.length < 5) return;
+      const stream = new DataView(e.data).getUint32(1, true);
+      if (stream === 0 && out.greeting === null) {
+        out.greeting = ms();
+        const host8 = new TextEncoder().encode(host);
+        const connect = new Uint8Array(3 + host8.length);
+        connect[0] = 0x01;
+        connect[1] = port & 255;
+        connect[2] = port >> 8;
+        connect.set(host8, 3);
+        ws.send(wispPacket(0x01, 1, connect));
+        // In pieces no bigger than TLS records, as the transports send them:
+        // relays cap the size of a WebSocket message.
+        for (let i = 0; i < payload.length; i += 16384) ws.send(wispPacket(0x02, 1, payload.subarray(i, i + 16384)));
+      } else if (stream === 1 && (b[0] === 0x02 || b[0] === 0x04)) {
+        out.reply = ms();
+        out.replyKind = b[0] === 0x02 ? 'data' : 'close (reason ' + b[5] + ')';
+        finish();
+      }
+    };
+    timer = setTimeout(() => finish(`nothing back in ${limit / 1000}s`), limit);
+  });
+}
+
+async function timedFetch(url, limit) {
+  const t0 = performance.now();
+  const ms = () => Math.round(performance.now() - t0);
+  const run = (async () => {
+    const r = await upstreamFetch(url, {
+      method: 'GET', redirect: 'manual', credentials: 'omit',
+      headers: { 'user-agent': navigator.userAgent, accept: '*/*', 'accept-encoding': 'gzip, deflate' },
+    });
+    const head = ms();
+    const body = await readAll(await decodedBody(r.body, (r.headers.get('content-encoding') || '').toLowerCase()));
+    return `HTTP ${r.status}, headers after ${head} ms, ${body.length} bytes after ${ms()} ms`;
+  })();
+  const timeout = new Promise((_, fail) => setTimeout(() => fail(new Error(`no answer in ${limit / 1000}s`)), limit));
+  try { return await Promise.race([run, timeout]); } catch (err) { return `FAILED after ${ms()} ms: ${errText(err)}`; }
+}
+
+function diagnostics(event) {
+  const enc = new TextEncoder();
+  let ctrl;
+  const lines = [];
+  const stream = new ReadableStream({ start(c) { ctrl = c; } });
+  const send = (html) => { try { ctrl.enqueue(enc.encode(html)); } catch (err) {} };
+  const line = (label, value, bad) => {
+    lines.push(`${label}: ${value}`);
+    send(`<div class="l${bad ? ' bad' : ''}"><b>${esc(label)}</b> ${esc(String(value))}</div>\n`);
+  };
+
+  send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Diagnostics</title><style>${PAGE_STYLE}
+.l{font:13px/1.5 ui-monospace,monospace;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06);white-space:pre-wrap;word-break:break-word}
+.l b{color:#66fcf1;font-weight:600}.bad,.bad b{color:#e8a06c}
+textarea{width:100%;height:220px;margin-top:14px;background:rgba(255,255,255,.06);color:inherit;border:1px solid rgba(255,255,255,.14);border-radius:8px;font:12px ui-monospace,monospace;padding:8px}
+button{margin-top:8px;padding:8px 16px;border-radius:8px;border:1px solid #45a29e;background:rgba(69,162,158,.2);color:inherit;font:inherit;cursor:pointer}
+</style><div class="c" style="max-width:820px"><div class="s">Peekaboom</div><h1>Diagnostics</h1>
+<!--${' '.repeat(1024)}-->\n`);
+
+  const work = (async () => {
+    await state();
+    const st = stateData;
+    const kind = transportOf(st);
+    const relay = st.wisp || CONFIG.wisp;
+    line('build', SW_BUILD);
+    line('time', new Date().toISOString());
+    line('browser', navigator.userAgent);
+    line('device', `${navigator.hardwareConcurrency || '?'} cores, ${navigator.deviceMemory || '?'} GB memory`
+      + (navigator.connection ? `, network ${navigator.connection.effectiveType || '?'}`
+        + ` ~${navigator.connection.rtt ?? '?'} ms rtt ~${navigator.connection.downlink ?? '?'} Mbps` : ''));
+    line('transport', kind + (kind === 'cors' ? ` via ${st.cors || '(no proxy set)'}` : ` via ${relay}`));
+
+    // CPU: rewriting a made-up 300 KB script, the work every page's scripts get.
+    {
+      let src = '';
+      for (let i = 0; src.length < 300000; i++) {
+        src += `function f${i}(a){var b=document.querySelector("#x${i}");if(b){b.src="/img/${i}.png";location.href;}return a+${i};}\n`;
+      }
+      const t0 = performance.now();
+      rewriteAssetSync({ kind: 'js', base: 'https://example.com/', type: 'text/javascript', worker: false }, enc.encode(src));
+      const ms = Math.round(performance.now() - t0);
+      line('cpu', `rewrote 300 KB of script in ${ms} ms (a fast laptop takes about 25)`, ms > 1500);
+    }
+
+    {
+      const t0 = performance.now();
+      try {
+        await upstream();
+        line('transport start', `ready after ${Math.round(performance.now() - t0)} ms`);
+      } catch (err) {
+        line('transport start', `FAILED: ${transportError(err)}`, true);
+      }
+    }
+
+    if (kind !== 'cors') {
+      const r = await wispRoundTrip(relay, 'example.com', 80,
+        enc.encode('HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n'), 20000);
+      line('relay websocket', r.open === null ? 'never opened' : `opened after ${r.open} ms`, r.open === null);
+      line('relay greeting', r.greeting === null ? 'never came' : `after ${r.greeting} ms`, r.greeting === null);
+      if (r.greeting !== null) {
+        line('relay round trip (small upload)', r.reply === null ? `FAILED: ${r.error}` : `${r.replyKind} after ${r.reply} ms`, r.reply === null);
+      } else if (r.error) line('relay error', r.error, true);
+
+      if (r.reply !== null) {
+        const body = 'x'.repeat(64 * 1024);
+        const big = await wispRoundTrip(relay, 'httpbin.org', 80, enc.encode(
+          `POST /status/204 HTTP/1.1\r\nHost: httpbin.org\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`), 30000);
+        line('relay round trip (64 KB upload)', big.reply === null ? `FAILED: ${big.error}` : `${big.replyKind} after ${big.reply} ms`, big.reply === null);
+      }
+    }
+
+    for (const u of ['https://example.com/', 'https://www.google.com/']) {
+      const r = await timedFetch(u, 40000);
+      line('fetch ' + u, r, r.startsWith('FAILED'));
+    }
+    {
+      const t0 = performance.now();
+      const all = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+        timedFetch(`https://example.com/?px_diag=${i}-${Date.now()}`, 60000)));
+      const failed = all.filter((x) => x.startsWith('FAILED'));
+      line('10 fetches at once', `${Math.round(performance.now() - t0)} ms, ${failed.length} failed` + (failed.length ? `: ${failed[0]}` : ''), failed.length > 0);
+    }
+    line('done', `${new Date().toISOString()}`);
+  })().catch((err) => line('diagnostics crashed', errText(err), true)).then(() => {
+    send(`<textarea readonly id="t">${esc(lines.join('\n'))}</textarea>
+<button onclick="var t=document.getElementById('t');t.select();try{navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}this.textContent='Copied'">Copy results</button></div>`);
+    try { ctrl.close(); } catch (err) {}
+  });
+  try { event.waitUntil(work); } catch (err) {}
+
+  return new Response(stream, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
 // ---------------------------------------------------------------- events
 
 self.addEventListener('install', (event) => {
@@ -3421,6 +3617,7 @@ self.addEventListener('fetch', (event) => {
     // handles ?url= itself, by opening it in a tab.
     if (url.pathname === SW_PATH) return;
     if (HOME_PATH.test(url.pathname)) return;
+    if (url.pathname === DIAG_PATH) { event.respondWith(diagnostics(event)); return; }
   }
   event.respondWith(route(event, request, url));
 });
