@@ -70,6 +70,20 @@ npx @mercuryworkshop/wisp-js
 
 Then enter `ws://localhost:5001` in the settings page.
 
+other public wisps for settings page (if anura.pro is blocked):
+```
+wss://girlspreples.org/wi/
+wss://boxcasa.net/wi/
+wss://api.scvmath.org/wi/
+wss://shop.kristenblackburnvolleyballcamps.com/wi/
+wss://learn.southpadreislandkiteboarding.com/wi/
+wss://bananadogstore.com/socket/
+wss://aplusmartialarts-templehills.com/socket/
+wss://actingoutdoor.com/socket/
+wss://restorecounselingcenter.org/socket/
+```
+
+
 <br>
 
 ### Transports
@@ -79,7 +93,7 @@ Pick one under **Settings → Transport**:
 | Transport    | Goes through   | Notes                                                                                                   |
 | ------------ | -------------- | ------------------------------------------------------------------------------------------------------- |
 | `libcurl.js` | a wisp relay   | The default.                                                                                            |
-| `epoxy`      | a wisp relay   | [epoxy-tls](https://github.com/MercuryWorkshop/epoxy-tls) instead of libcurl.js. Downloads ~1 MB the first time. |
+| `epoxy`      | a wisp relay   | [epoxy-tls](https://github.com/MercuryWorkshop/epoxy-tls). Downloads ~1 MB the first time. |
 | `CORS proxy` | any CORS proxy | No WebSocket relay needed, so it works where WebSockets are blocked. See below.                         |
 
 The CORS proxy address takes `{url}` where the site's address goes, e.g. `https://host/?url={url}`.
@@ -89,13 +103,6 @@ In CORS mode the browser won't let the proxy send cookies or headers like `Refer
 Sites' own WebSockets connect directly from your browser instead of going through a relay.
 
 <br>
-
-### "Relay not answering"
-
-Every site shows this when the wisp relay can't be reached, or when something on the network accepts the WebSocket and then holds it (common with school web filters and inspecting proxies).
-Try another relay, or switch to the `CORS proxy` transport, which doesn't use WebSockets at all.
-
-If sites still won't load, **Settings → Diagnostics** (or `knoiren://diagnostics`) times each step on that device and network, and has a button to copy the results.
 
 <br>
 <br>
