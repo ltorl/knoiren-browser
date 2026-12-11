@@ -69,7 +69,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/ltorl/quick-wisp/wisp.js | node
 ```
 more details on https://github.com/ltorl/quick-wisp
 
-Then enter `ws://localhost:5001` in the settings page.
+Then enter `ws://localhost:8080` in the settings page.
 
 <br>
 
