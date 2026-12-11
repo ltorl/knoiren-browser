@@ -389,7 +389,6 @@ function blockedReason(u, self) {
     return 'Local and internal hostnames cannot be proxied.';
   }
   if (/^[\d.]+$/.test(h) || h.startsWith('[') || h.includes(':')) return 'IP addresses cannot be proxied.';
-  if (h === self.hostname) return 'The proxy cannot proxy itself.';
   return null;
 }
 
