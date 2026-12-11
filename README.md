@@ -65,8 +65,9 @@ These all use a public wisp which may have some site limitations. <br>
 You can run a wisp server locally with:
 
 ```bash
-npx @mercuryworkshop/wisp-js
+curl -fsSL https://cdn.jsdelivr.net/gh/ltorl/quick-wisp/wisp.js | node
 ```
+more details on https://github.com/ltorl/quick-wisp
 
 Then enter `ws://localhost:5001` in the settings page.
 
