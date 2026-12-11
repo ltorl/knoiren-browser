@@ -73,11 +73,12 @@ Then enter `ws://localhost:8080` in the settings page.
 
 <br>
 
-#### other public wisps for settings page (if boxcasa.net is blocked):
+#### other public wisps for settings page:
 ```
-wss://wisp.anjomous.workers.dev
-wss://girlspreples.org/wi/
+wss://wisp.anjomous.workers.dev/
 wss://anura.pro/
+wss://girlspreples.org/wi/
+wss://boxcasa.net/wi/
 wss://api.scvmath.org/wi/
 wss://shop.kristenblackburnvolleyballcamps.com/wi/
 wss://learn.southpadreislandkiteboarding.com/wi/
