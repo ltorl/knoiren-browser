@@ -3164,16 +3164,11 @@ void main() {
             }
             inner.appendChild(row);
 
-            const fallback = cors
-                ? 'Every request goes to this address. Put {url} where the site’s address belongs, as in https://host/?url={url}; '
-                + 'without it the address is added to the end, as cors-anywhere expects (https://host/).'
-                : '';
-            const noteText = transportNote || fallback;
-            if (noteText) {
+            if (transportNote) {
                 const note = document.createElement('div');
                 note.className = 'set-note';
-                note.dataset.transportNote = fallback;
-                note.textContent = noteText;
+                note.dataset.transportNote = '';
+                note.textContent = transportNote;
                 inner.appendChild(note);
             }
         }
