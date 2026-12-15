@@ -3189,22 +3189,40 @@ void main() {
             inner.appendChild(row);
         }
 
-        // Re-runs the favicon refresh at the end of this file. The icon can be
-        // left stale by a browser that fetched it before the page was written.
-        // Cloaked, the window's title is "New tab", like a browser's own empty
-        // tab. Turned off, it says what it is.
+        // Cloaked, the window's title is "New tab" and its icon a browser's own
+        // empty-tab icon. Turned off, it says what it is, with Knoiren's icon.
+        const KNOIREN_ICON = 'data:image/png;base64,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';
         const CLOAK_KEY = 'knoiren-uncloaked';
+        // The page's own cloaking icons, kept to put back when cloaking is
+        // turned on again.
+        const CLOAK_ICONS = [...document.querySelectorAll("link[rel='icon']")].map(l => l.cloneNode(true));
         let cloaked = true;
         try { cloaked = localStorage.getItem(CLOAK_KEY) !== '1'; } catch (e) { }
+        function applyCloak() {
+            document.title = cloaked ? 'New tab' : 'knoiren';
+            document.querySelectorAll("link[rel='icon']").forEach(l => l.remove());
+            if (cloaked) {
+                CLOAK_ICONS.forEach(l => document.head.appendChild(l.cloneNode(true)));
+            } else {
+                const link = document.createElement('link');
+                link.rel = 'icon';
+                link.type = 'image/png';
+                link.href = KNOIREN_ICON;
+                document.head.appendChild(link);
+            }
+        }
         function setCloaked(on) {
             cloaked = !!on;
             try {
                 if (cloaked) localStorage.removeItem(CLOAK_KEY);
                 else localStorage.setItem(CLOAK_KEY, '1');
             } catch (e) { }
-            document.title = cloaked ? 'New tab' : 'knoiren';
+            applyCloak();
         }
-        if (!cloaked) document.title = 'knoiren';
+        if (!cloaked) applyCloak();
+
+        // Re-runs the favicon refresh at the end of this file. The icon can be
+        // left stale by a browser that fetched it before the page was written.
 
         function buildFaviconSection(inner) {
             inner.appendChild(settingsSection('Favicon'));
