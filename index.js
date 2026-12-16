@@ -1102,7 +1102,8 @@ const PAGE_STYLE = `
   pre,code{white-space:pre-wrap;word-break:break-all;font-size:13px}
   pre{color:var(--mute);margin:0}
   .s span{text-transform:none}
-  pre a{color:inherit}
+  pre a{color:inherit;text-decoration:none}
+  pre a:hover{text-decoration:underline}
   .r input{display:block;width:100%;box-sizing:border-box;margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;outline:none}
   .r input:focus{border-color:var(--mute)}`;
 
