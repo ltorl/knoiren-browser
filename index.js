@@ -2,6 +2,8 @@
 //
 //   node index.js              (Node 20+, no dependencies)
 //   node index.js -proxy       proxy server only, no browser UI
+//   node index.js -wisp        browser UI, proxy, and a Wisp server
+//   node index.js -proxy -wisp proxy and a Wisp server, no browser UI
 //   open http://localhost:8080/ for the Knoiren Browser UI
 //   <iframe src="https://<host>:8787/__px/https://example.com/"></iframe>
 //
@@ -14,11 +16,15 @@
 // mute tabs in pages. It takes a comma-separated list of origins, or * for any
 // origin (any page that embeds the proxy can then run code in proxied pages).
 //
+// With -wisp, the proxy's port also takes Wisp (v1) connections at /qw/
+// (ws://<host>:8787/qw/), from quick-wisp: https://github.com/ltorl/quick-wisp
+//
 // Everything is in this one file: the HTTP servers, the proxy, a small HTML
 // rewriter, the script injected into every page and the UI page.
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import zlib from 'node:zlib';
 import tls from 'node:tls';
 import dns from 'node:dns/promises';
@@ -39,6 +45,10 @@ const UI_ORIGINS = parseOrigins(process.env.UI_ORIGIN);
 // -proxy / --proxy (or PROXY_ONLY=1): serve only the proxy, not the browser UI.
 const PROXY_ONLY = process.argv.slice(2).some((a) => a === '-proxy' || a === '--proxy') ||
   /^(1|true|yes)$/i.test(process.env.PROXY_ONLY || '');
+// -wisp / --wisp (or WISP=1): also run a Wisp server on the proxy's port, at WISP_PATH.
+const WISP = process.argv.slice(2).some((a) => a === '-wisp' || a === '--wisp') ||
+  /^(1|true|yes)$/i.test(process.env.WISP || '');
+const WISP_PATH = '/qw/';
 const PREFIX = '/__px/';
 const ORIGIN_COOKIE = '__px_origin';
 
@@ -2961,6 +2971,7 @@ function upstreamSocket(target, port, secure, ca) {
 }
 
 server.on('upgrade', async (req, socket, head) => {
+  if (isWispRequest(req)) { wispUpgrade(req, socket, head); return; }
   socket.on('error', () => {});
   try {
     const request = toRequest(req, false);
@@ -3008,6 +3019,386 @@ server.on('upgrade', async (req, socket, head) => {
     else socket.destroy();
   }
 });
+
+// ---------------------------------------------------------------- Wisp server
+// From quick-wisp (https://github.com/ltorl/quick-wisp): a Wisp v1 server,
+// TCP and UDP streams over one WebSocket. Only with -wisp, and only at
+// WISP_PATH; every other upgrade is a proxied site's own WebSocket. It goes
+// through safeLookup like the proxy, so it can't reach private addresses.
+
+const WISP_BUFFER = 256;                       // packets the client may send per TCP stream before a CONTINUE
+const WISP_CONTINUE_EVERY = WISP_BUFFER / 4;   // top the client back up early so it never stalls
+const WISP_WS_HIGH = 4 * 1024 * 1024;          // pause remote reads when this much is queued to the client
+const WISP_REMOTE_HIGH = 1024 * 1024;          // hold CONTINUE when this much is queued to a remote socket
+const WISP_SMALL = 1024;                       // payloads up to this size are copied into the frame header
+const WISP_MAX_FRAME = 16 * 1024 * 1024;       // max websocket message size
+const WISP_CONNECT_TIMEOUT = 10_000;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const LITTLE_ENDIAN = os.endianness() === 'LE';
+
+const W_CONNECT = 0x01, W_DATA = 0x02, W_CONTINUE = 0x03, W_CLOSE = 0x04;
+const W_TCP = 0x01, W_UDP = 0x02;
+const WR = {
+  UNKNOWN: 0x01, VOLUNTARY: 0x02, NETWORK: 0x03,
+  INVALID: 0x41, UNREACHABLE: 0x42, TIMEOUT: 0x43, REFUSED: 0x44, BLOCKED: 0x48,
+};
+
+function wispReason(err) {
+  if (err && err.blocked) return WR.BLOCKED;
+  switch (err && err.code) {
+    case 'ENOTFOUND': case 'EAI_AGAIN': case 'EHOSTUNREACH': case 'ENETUNREACH': return WR.UNREACHABLE;
+    case 'ECONNREFUSED': return WR.REFUSED;
+    case 'ETIMEDOUT': return WR.TIMEOUT;
+    case 'ERR_SOCKET_BAD_PORT': case 'ERR_INVALID_ARG_VALUE': return WR.INVALID;
+    default: return WR.NETWORK;
+  }
+}
+
+// safeLookup, with its refusal of a private address marked as such.
+function wispLookup(host, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
+  safeLookup(host, opts || {}, (err, ...rest) => {
+    if (err && !err.code) err.blocked = true;
+    cb(err, ...rest);
+  });
+}
+
+// net.connect skips the lookup for an address given as an IP, so check it here.
+function wispBlockedIp(host) {
+  return net.isIP(host) !== 0 && isPrivate(host);
+}
+
+// XOR-unmask in place, 4 bytes at a time.
+function wsUnmask(buf, m) {
+  const len = buf.length;
+  let i = 0;
+  if (len >= 32) {
+    const lead = (4 - (buf.byteOffset & 3)) & 3;
+    for (; i < lead; i++) buf[i] ^= m[i & 3];
+    const b0 = m[i & 3], b1 = m[(i + 1) & 3], b2 = m[(i + 2) & 3], b3 = m[(i + 3) & 3];
+    const mw = LITTLE_ENDIAN ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) : (b3 | (b2 << 8) | (b1 << 16) | (b0 << 24));
+    const words = (len - i) >>> 2;
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset + i, words);
+    for (let w = 0; w < words; w++) u32[w] ^= mw;
+    i += words << 2;
+  }
+  for (; i < len; i++) buf[i] ^= m[i & 3];
+}
+
+// A minimal RFC 6455 server socket, binary messages only.
+class WispSocket {
+  constructor(sock) {
+    this.sock = sock;
+    this.chunks = [];
+    this.size = 0;
+    this.frags = [];
+    this.fragOp = 0;
+    this.closed = false;
+    this.corked = false;
+    this.onmessage = () => {};
+    this.onbatch = () => {};
+    this.onclose = () => {};
+    this.ondrain = () => {};
+    this.uncork = () => { this.corked = false; this.sock.uncork(); };
+    sock.setNoDelay(true);
+    sock.setKeepAlive(true, 30000);
+    sock.on('data', (d) => this.feed(d));
+    sock.on('drain', () => this.ondrain());
+    sock.on('error', () => sock.destroy());
+    sock.on('close', () => this.finish());
+  }
+
+  feed(d) {
+    if (this.closed) return;
+    this.chunks.push(d);
+    this.size += d.length;
+    while (!this.closed && this.parse());
+    this.onbatch();
+  }
+
+  peek(n) {
+    if (this.chunks[0].length < n && this.chunks.length > 1) {
+      this.chunks = [Buffer.concat(this.chunks, this.size)];
+    }
+    return this.chunks[0];
+  }
+
+  take(n) {
+    if (n === 0) return Buffer.alloc(0);
+    const b = this.peek(n);
+    const out = b.subarray(0, n);
+    if (b.length === n) this.chunks.shift();
+    else this.chunks[0] = b.subarray(n);
+    this.size -= n;
+    return out;
+  }
+
+  parse() {
+    if (this.size < 2) return false;
+    const b = this.peek(this.size < 14 ? this.size : 14);
+    const fin = b[0] & 0x80, op = b[0] & 0x0f, masked = b[1] & 0x80;
+    let len = b[1] & 0x7f, off = 2;
+    if (len === 126) {
+      if (b.length < 4) return false;
+      len = b.readUInt16BE(2); off = 4;
+    } else if (len === 127) {
+      if (b.length < 10) return false;
+      if (b.readUInt32BE(2) !== 0) return this.close(1009);
+      len = b.readUInt32BE(6); off = 10;
+    }
+    if (len > WISP_MAX_FRAME) return this.close(1009);
+    const hdr = off + (masked ? 4 : 0);
+    if (this.size < hdr + len) return false;
+
+    // Socket chunks are never reused by Node, so unmasking in place is safe.
+    const head = this.take(hdr);
+    const payload = this.take(len);
+    if (masked) wsUnmask(payload, head.subarray(off, off + 4));
+
+    if (op === 0x2 && fin) { this.onmessage(payload); return true; } // fast path
+    if (op === 0x8) return this.close(1000);
+    if (op === 0x9) { this.raw(0xA, payload); return true; }
+    if (op === 0xA) return true;
+    if (op !== 0x0 && op !== 0x1 && op !== 0x2) return this.close(1002);
+
+    if (op !== 0) { this.frags = []; this.fragOp = op; }
+    this.frags.push(payload);
+    if (fin) {
+      const msg = this.frags.length === 1 ? this.frags[0] : Buffer.concat(this.frags);
+      this.frags = [];
+      if (this.fragOp === 0x2) this.onmessage(msg);
+    }
+    return true;
+  }
+
+  // Writes are corked and flushed once per event-loop turn (one writev syscall).
+  write(buf) {
+    if (!this.corked) {
+      this.corked = true;
+      this.sock.cork();
+      setImmediate(this.uncork);
+    }
+    this.sock.write(buf);
+  }
+
+  // A binary frame holding one Wisp packet; false when the client is backed up.
+  packet(type, id, payload) {
+    if (this.closed || this.sock.destroyed) return false;
+    const plen = payload ? payload.length : 0;
+    const len = 5 + plen;
+    const hl = len < 126 ? 2 : len < 65536 ? 4 : 10;
+    const inline = plen <= WISP_SMALL;
+    const h = Buffer.allocUnsafe(hl + 5 + (inline ? plen : 0));
+    h[0] = 0x82;
+    if (hl === 2) h[1] = len;
+    else if (hl === 4) { h[1] = 126; h.writeUInt16BE(len, 2); }
+    else { h[1] = 127; h.writeUInt32BE(0, 2); h.writeUInt32BE(len, 6); }
+    h[hl] = type;
+    h.writeUInt32LE(id >>> 0, hl + 1);
+    if (inline) {
+      if (plen) payload.copy(h, hl + 5);
+      this.write(h);
+    } else {
+      this.write(h);
+      this.write(payload);
+    }
+    return this.sock.writableLength < WISP_WS_HIGH;
+  }
+
+  raw(op, payload) {
+    if (this.closed || this.sock.destroyed) return;
+    const h = Buffer.allocUnsafe(2 + payload.length);
+    h[0] = 0x80 | op;
+    h[1] = payload.length; // control frames are <= 125 bytes
+    payload.copy(h, 2);
+    this.write(h);
+  }
+
+  close(code) {
+    if (this.closed) return false;
+    const c = Buffer.allocUnsafe(2);
+    c.writeUInt16BE(code || 1000);
+    this.raw(0x8, c);
+    this.sock.end();
+    this.finish();
+    return false;
+  }
+
+  finish() {
+    if (this.closed) return;
+    this.closed = true;
+    this.chunks = [];
+    this.onclose();
+  }
+}
+
+function handleWisp(ws) {
+  const streams = new Map();
+  const paused = new Set();
+  const corked = [];
+
+  const sendContinue = (id) => {
+    const p = Buffer.allocUnsafe(4);
+    p.writeUInt32LE(WISP_BUFFER, 0);
+    ws.packet(W_CONTINUE, id, p);
+  };
+  const sendClose = (id, reason) => ws.packet(W_CLOSE, id, Buffer.from([reason]));
+
+  const closeStream = (id, reason, notify) => {
+    const s = streams.get(id);
+    if (!s) return;
+    streams.delete(id);
+    paused.delete(s);
+    s.closed = true;
+    try { if (s.sock) s.type === W_TCP ? s.sock.destroy() : s.sock.close(); } catch {}
+    if (notify) sendClose(id, reason);
+  };
+
+  ws.ondrain = () => {
+    for (const s of paused) if (!s.closed) s.sock.resume();
+    paused.clear();
+  };
+
+  // Flush everything written to remote sockets while parsing one chunk from the client.
+  ws.onbatch = () => {
+    for (let i = 0; i < corked.length; i++) {
+      const s = corked[i];
+      s.corked = false;
+      if (!s.closed) s.sock.uncork();
+    }
+    corked.length = 0;
+  };
+
+  ws.onclose = () => {
+    for (const id of [...streams.keys()]) closeStream(id, WR.UNKNOWN, false);
+  };
+
+  function openTcp(id, host, port) {
+    const sock = net.connect({ host, port, lookup: wispLookup, noDelay: true });
+    const s = { type: W_TCP, sock, recv: 0, waiting: false, corked: false, closed: false };
+    streams.set(id, s);
+    sock.setTimeout(WISP_CONNECT_TIMEOUT, () => closeStream(id, WR.TIMEOUT, true));
+    sock.once('connect', () => sock.setTimeout(0));
+    sock.on('data', (d) => {
+      if (s.closed) return;
+      if (!ws.packet(W_DATA, id, d)) {
+        sock.pause();
+        paused.add(s);
+      }
+    });
+    sock.on('error', (err) => { if (!s.closed) closeStream(id, wispReason(err), true); });
+    sock.on('close', () => { if (!s.closed) closeStream(id, WR.VOLUNTARY, true); });
+  }
+
+  function openUdp(id, host, port) {
+    const s = { type: W_UDP, sock: null, queue: [], ready: false, closed: false };
+    streams.set(id, s);
+    wispLookup(host, {}, (err, addr, family) => {
+      if (s.closed) return;
+      if (err) return closeStream(id, wispReason(err), true);
+      const sock = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+      s.sock = sock;
+      sock.on('error', (e) => { if (!s.closed) closeStream(id, wispReason(e), true); });
+      sock.on('message', (m) => { if (!s.closed) ws.packet(W_DATA, id, m); });
+      sock.connect(port, addr, () => {
+        if (s.closed) return;
+        s.ready = true;
+        for (const q of s.queue) sock.send(q);
+        s.queue = null;
+      });
+    });
+  }
+
+  function onTcpData(id, s, payload) {
+    if (!s.corked) {
+      s.corked = true;
+      s.sock.cork();
+      corked.push(s);
+    }
+    s.sock.write(payload);
+    if (++s.recv >= WISP_CONTINUE_EVERY && !s.waiting) {
+      if (s.sock.writableLength > WISP_REMOTE_HIGH) {
+        s.waiting = true;
+        s.sock.once('drain', () => {
+          s.waiting = false;
+          if (!s.closed) { s.recv = 0; sendContinue(id); }
+        });
+      } else {
+        s.recv = 0;
+        sendContinue(id);
+      }
+    }
+  }
+
+  ws.onmessage = (msg) => {
+    if (msg.length < 5) return;
+    const type = msg[0];
+    const id = msg.readUInt32LE(1);
+
+    if (type === W_DATA) {
+      const s = streams.get(id);
+      if (!s) return;
+      const payload = msg.subarray(5);
+      if (s.type === W_TCP) onTcpData(id, s, payload);
+      else if (s.ready) s.sock.send(payload);
+      else s.queue.push(payload);
+      return;
+    }
+
+    if (type === W_CONNECT) {
+      const payload = msg.subarray(5);
+      if (id === 0 || payload.length < 3) return sendClose(id, WR.INVALID);
+      if (streams.has(id)) closeStream(id, WR.VOLUNTARY, false);
+      const stype = payload[0];
+      const port = payload.readUInt16LE(1);
+      let host = payload.toString('utf8', 3).trim();
+      if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+      if (!host || port === 0 || (stype !== W_TCP && stype !== W_UDP)) return sendClose(id, WR.INVALID);
+      if (wispBlockedIp(host)) return sendClose(id, WR.BLOCKED);
+      try {
+        if (stype === W_TCP) openTcp(id, host, port);
+        else openUdp(id, host, port);
+      } catch (err) {
+        if (streams.has(id)) closeStream(id, wispReason(err), true);
+        else sendClose(id, wispReason(err));
+      }
+      return;
+    }
+
+    if (type === W_CLOSE) closeStream(id, msg.length > 5 ? msg[5] : WR.VOLUNTARY, false);
+  };
+
+  // The first CONTINUE, on stream 0, tells the client the per-stream buffer size.
+  sendContinue(0);
+}
+
+function isWispRequest(req) {
+  if (!WISP) return false;
+  const path = String(req.url || '').split('?')[0];
+  return path === WISP_PATH || path === WISP_PATH.slice(0, -1);
+}
+
+function wispUpgrade(req, sock, head) {
+  sock.on('error', () => {});
+  const key = req.headers['sec-websocket-key'];
+  if (!key || String(req.headers.upgrade).toLowerCase() !== 'websocket') {
+    sock.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  const lines = [
+    'HTTP/1.1 101 Switching Protocols',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Accept: ' + accept,
+  ];
+  const proto = req.headers['sec-websocket-protocol'];
+  if (proto) lines.push('Sec-WebSocket-Protocol: ' + proto.split(',')[0].trim());
+  sock.write(lines.join('\r\n') + '\r\n\r\n');
+  const ws = new WispSocket(sock);
+  handleWisp(ws);
+  if (head && head.length) ws.feed(head);
+}
 
 // The browser UI: one page, plus search suggestions (DuckDuckGo's autocomplete,
 // fetched here because the page can't call it cross-origin).
@@ -3097,6 +3488,7 @@ function banner() {
     '',
     ...(PROXY_ONLY ? [] : [row(rgb(74, 222, 128)('●'), 'Open', uiUrl)]),
     row(rgb(96, 165, 250)('●'), 'Proxy', proxyUrl),
+    ...(WISP ? [row(rgb(251, 191, 36)('●'), 'Wisp', proxyUrl.replace(/^http/, 'ws') + WISP_PATH)] : []),
     '',
     dim('  Ctrl+C to stop'),
     '',

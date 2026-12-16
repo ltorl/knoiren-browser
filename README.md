@@ -143,6 +143,25 @@ curl -sL https://cdn.jsdelivr.net/gh/ltorl/knoiren-browser/index.js | node - -pr
 This will just run the proxy. 
 
 <br>
+
+### Running a Wisp server too
+
+Add `-wisp` to also run a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) server (from [quick-wisp](https://github.com/ltorl/quick-wisp)) on the proxy's port, at `ws://<host>:8787/qw/`:
+
+```bash
+curl -sL https://cdn.jsdelivr.net/gh/ltorl/knoiren-browser/index.js | node - -wisp
+```
+
+| flags | runs |
+|-------|------|
+| *(none)* | UI and proxy |
+| `-wisp` | UI, proxy, and Wisp |
+| `-proxy` | proxy |
+| `-proxy -wisp` | proxy and Wisp |
+
+Like the proxy, the Wisp server won't connect to local or private addresses.
+
+<br>
 <br>
 
 <details>
