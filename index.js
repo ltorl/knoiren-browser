@@ -1102,6 +1102,7 @@ const PAGE_STYLE = `
   pre,code{white-space:pre-wrap;word-break:break-all;font-size:13px}
   pre{color:var(--mute);margin:0}
   .s span{text-transform:none}
+  pre a{color:inherit}
   .r input{display:block;width:100%;box-sizing:border-box;margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;outline:none}
   .r input:focus{border-color:var(--mute)}`;
 
@@ -1123,12 +1124,12 @@ function errorPage(status, title, detail) {
 function invalidUrlPage(detail) {
   return page(400, `<title>Invalid URL</title><div class="c"><div class="s">Error 400 - <span>Invalid URL</span></div>`
     + `<pre>${esc(detail)}</pre>`
-    + `<form class="r" action="/" method="get"><input name="url" placeholder="Redirect..." aria-label="Address to open" autocomplete="off" spellcheck="false" autocapitalize="off" autofocus></form></div>`);
+    + `<form class="r" action="/" method="get"><input name="url" placeholder="Redirect..." aria-label="Address to open" autocomplete="off" spellcheck="false" autocapitalize="off" onfocus="if(!this.value)this.value='https://'"></form></div>`);
 }
 
 function usagePage(self) {
   return page(self.pathname === '/' ? 200 : 404, `<title>Peekaboom</title><div class="c"><h1>:D</h1>
-<pre>PATH: ${esc(PREFIX)}{url}</pre></div>`);
+<pre>PATH: <a href="${esc(PREFIX)}">${esc(PREFIX)}{url}</a></pre></div>`);
 }
 
 // ---------------------------------------------------------------- HTML tokenizer
