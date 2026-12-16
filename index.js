@@ -278,7 +278,7 @@ async function resolveTarget(request) {
   // Convenience entry point: /?url=example.com
   if (url.pathname === '/' && url.searchParams.has('url')) {
     const target = normalizeInput(url.searchParams.get('url'));
-    if (!target) return { response: errorPage(400, 'Invalid URL', 'Pass a public http(s) URL.') };
+    if (!target) return { response: invalidUrlPage('Pass a public http(s) URL.') };
     return { response: Response.redirect(url.origin + PREFIX + target.href, 302) };
   }
 
@@ -288,7 +288,7 @@ async function resolveTarget(request) {
   if (url.pathname.startsWith(PREFIX)) {
     const raw = url.pathname.slice(PREFIX.length).replace(/^([a-z]+):\/(?!\/)/i, '$1://') + url.search;
     try { target = new URL(raw); } catch {
-      return { response: errorPage(400, 'Invalid URL', raw) };
+      return { response: invalidUrlPage(raw) };
     }
   } else {
     // A request that escaped rewriting (e.g. "/assets/app.js"): work out which
@@ -1100,7 +1100,10 @@ const PAGE_STYLE = `
   .s{color:var(--mute);font-size:13px;letter-spacing:.04em;text-transform:uppercase}
   h1{margin:4px 0 12px;font-size:20px}
   pre,code{white-space:pre-wrap;word-break:break-all;font-size:13px}
-  pre{color:var(--mute);margin:0}`;
+  pre{color:var(--mute);margin:0}
+  .s span{text-transform:none}
+  .r input{display:block;width:100%;box-sizing:border-box;margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;outline:none}
+  .r input:focus{border-color:var(--mute)}`;
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
@@ -1113,6 +1116,14 @@ function page(status, html) {
 
 function errorPage(status, title, detail) {
   return page(status, `<title>${esc(title)}</title><div class="c"><div class="s">Error ${status}</div><h1>${esc(title)}</h1><pre>${esc(detail)}</pre></div>`);
+}
+
+// An address that can't be proxied, with a box to try another. It is sent to
+// /?url=, which fills in https:// and redirects into the proxy.
+function invalidUrlPage(detail) {
+  return page(400, `<title>Invalid URL</title><div class="c"><div class="s">Error 400 - <span>Invalid URL</span></div>`
+    + `<pre>${esc(detail)}</pre>`
+    + `<form class="r" action="/" method="get"><input name="url" placeholder="Redirect..." aria-label="Address to open" autocomplete="off" spellcheck="false" autocapitalize="off" autofocus></form></div>`);
 }
 
 function usagePage(self) {
