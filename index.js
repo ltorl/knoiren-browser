@@ -1116,9 +1116,8 @@ function errorPage(status, title, detail) {
 }
 
 function usagePage(self) {
-  const example = `${self.origin}${PREFIX}https://example.com/`;
-  return page(self.pathname === '/' ? 200 : 404, `<title>Peekaboom</title><div class="c"><div class="s">Peekaboom</div><h1>Embed a site</h1>
-<pre>&lt;iframe src="${esc(example)}"&gt;&lt;/iframe&gt;</pre></div>`);
+  return page(self.pathname === '/' ? 200 : 404, `<title>Peekaboom</title><div class="c"><h1>:D</h1>
+<pre>PATH: ${esc(PREFIX)}{url}</pre></div>`);
 }
 
 // ---------------------------------------------------------------- HTML tokenizer
