@@ -3500,7 +3500,7 @@ function banner() {
     '',
     ...(PROXY_ONLY ? [] : [row(rgb(74, 222, 128)('●'), 'Open', uiUrl)]),
     row(rgb(96, 165, 250)('●'), 'Proxy', proxyUrl),
-    ...(WISP ? [row(rgb(251, 191, 36)('●'), 'Wisp', proxyUrl.replace(/^http/, 'ws') + WISP_PATH)] : []),
+    ...(WISP ? [row(rgb(192, 132, 252)('●'), 'Wisp', proxyUrl.replace(/^http/, 'ws') + WISP_PATH)] : []),
     '',
     dim('  Ctrl+C to stop'),
     '',
